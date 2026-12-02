@@ -6,7 +6,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:
 umask 077
 
 # 基础路径定义
-export SCRIPT_VERSION="122"
+export SCRIPT_VERSION="123"
 export DEFAULT_SNI="www.amd.com"
 export WS_EARLY_DATA_SIZE="2560"
 export WS_EARLY_DATA_HEADER="Sec-WebSocket-Protocol"
@@ -225,10 +225,12 @@ _get_public_ip() {
 }
 _get_ip() { _get_public_ip; } # 别名兼容
 
-# --- 客户端连接地址: 自动探测公网 IPv4 / IPv6 ---
-# 双栈 VPS 让用户选择用哪个地址；单栈 VPS 自动使用唯一地址，不再打断创建流程。
-# 需要指定域名或其他地址时，可设置环境变量 NODE_CONNECT_ADDR="example.com"。
-# 探测失败（无外网、DNS 异常）时回退到已检测地址或手动输入，不阻断节点创建。
+# --- 客户端连接地址: 枚举本机公网地址 + 探测出网地址 ---
+# 单网卡多 IP（多个 IPv4 别名、多个 IPv6）时，外部探测只会返回出网的那一个，
+# 因此候选地址以本机 `ip addr` 枚举为准，外部探测仅用于标记「已验证出网」。
+# 只有一个地址时自动使用，不打断创建流程；多个地址时列菜单让用户选。
+# 需要固定使用域名或其他地址时，可设置环境变量 NODE_CONNECT_ADDR="example.com"。
+# 枚举不可用（没有 ip 命令）或探测失败时回退到已检测地址或手动输入，不阻断节点创建。
 _conn_ipv4() {
     local ip
     ip=$(timeout 5 curl -fsS4 --max-time 3 https://icanhazip.com 2>/dev/null || timeout 5 curl -fsS4 --max-time 3 https://ipinfo.io/ip 2>/dev/null)
@@ -245,38 +247,134 @@ _conn_ipv6() {
     return 0
 }
 
+# 私有 / 不可路由的 IPv4 客户端连不上，列进候选只会让人选错
+_local_addr_ipv4_usable() {
+    local a b c d
+    [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    a=${BASH_REMATCH[1]}; b=${BASH_REMATCH[2]}; c=${BASH_REMATCH[3]}; d=${BASH_REMATCH[4]}
+    (( a <= 255 && b <= 255 && c <= 255 && d <= 255 )) || return 1
+    (( a == 0 || a == 10 || a == 127 )) && return 1
+    (( a == 169 && b == 254 )) && return 1
+    (( a == 172 && b >= 16 && b <= 31 )) && return 1
+    (( a == 192 && b == 168 )) && return 1
+    (( a == 100 && b >= 64 && b <= 127 )) && return 1
+    return 0
+}
+
+# 链路本地、唯一本地（fc00::/7）、未指定与回环地址都不是可路由的客户端地址
+_local_addr_ipv6_usable() {
+    local ip="${1,,}"
+    [[ "$ip" == *:* ]] || return 1
+    [[ "$ip" =~ ^[0-9a-f:]+$ ]] || return 1
+    [[ "$ip" == "::" || "$ip" == "::1" ]] && return 1
+    [[ "$ip" == fe80:* ]] && return 1
+    [[ "$ip" == fc* || "$ip" == fd* ]] && return 1
+    return 0
+}
+
+# 枚举本机 scope global 地址，输出地址本身，IPv4 在前、IPv6 在后。
+# deprecated / temporary 的 IPv6 会随生命周期或隐私扩展变化，写进分享链接很快失效，一并排除。
+_local_global_addrs() {
+    command -v ip >/dev/null 2>&1 || return 0
+    local v4 v6 addr
+    v4=$(ip -4 addr show up scope global 2>/dev/null \
+        | awk '/^[ \t]*inet /{sub(/^[ \t]*inet /,""); sub(/\/.*/,""); print}')
+    v6=$(ip -6 addr show up scope global 2>/dev/null \
+        | awk '/^[ \t]*inet6 /{
+                   if ($0 ~ /deprecated/ || $0 ~ /temporary/) next
+                   sub(/^[ \t]*inet6 /,""); sub(/\/.*/,""); print
+               }')
+    while IFS= read -r addr; do
+        [ -n "$addr" ] || continue
+        _local_addr_ipv4_usable "$addr" || continue
+        printf '%s\n' "$addr"
+    done <<< "$v4"
+    while IFS= read -r addr; do
+        [ -n "$addr" ] || continue
+        _local_addr_ipv6_usable "$addr" || continue
+        printf '%s\n' "$addr"
+    done <<< "$v6"
+}
+
+# 输出候选连接地址，每行 "<地址>\t<标记>"；标记 primary 表示外部探测确认过该地址能出网。
+# 探测结果也并入候选，保证没有 ip 命令（或 ip 不支持 scope global）时行为与旧版一致。
+_local_public_addrs() {
+    local v4 v6
+    v4=$(_conn_ipv4 2>/dev/null || true)
+    v6=$(_conn_ipv6 2>/dev/null || true)
+    {
+        printf '%s\n' "$v4"
+        _local_global_addrs 2>/dev/null || true
+        printf '%s\n' "$v6"
+    } | awk -v v4="$v4" -v v6="$v6" '
+        NF == 0 { next }
+        ($0 in seen) { next }
+        { seen[$0] = 1; order[++n] = $0 }
+        END {
+            for (i = 1; i <= n; i++)
+                if (order[i] !~ /:/) print order[i] "\t" ((order[i] == v4) ? "primary" : "")
+            for (i = 1; i <= n; i++)
+                if (order[i] ~ /:/) print order[i] "\t" ((order[i] == v6) ? "primary" : "")
+        }
+    '
+}
+
 # 返回客户端连接地址；IPv6 返回不带方括号的原始地址，由调用方按需加 []
+# stdout 只输出地址本身，菜单与提示一律走 stderr，避免污染 $(...) 取值
 _choose_connect_addr() {
     local fallback="${1:-${server_ip:-}}"
-    local v4="" v6="" choice="" manual=""
+    local list total i addr mark family choice manual default_addr
     if [ -n "${NODE_CONNECT_ADDR:-}" ]; then
         printf '%s' "$NODE_CONNECT_ADDR"
         return 0
     fi
-    v4=$(_conn_ipv4)
-    v6=$(_conn_ipv6)
-    if [ -n "$v4" ] && [ -n "$v6" ]; then
-        _info "检测到公网 IPv4: ${v4}"
-        _info "检测到公网 IPv6: ${v6}"
-        echo "请选择客户端连接地址:" >&2
-        echo "  1) IPv4  ${v4}" >&2
-        echo "  2) IPv6  ${v6}" >&2
-        echo "  3) 手动输入 IP 或域名" >&2
-        read -p "请选择 [1/2/3] (默认: 1): " choice
-        case "$(printf '%s' "$choice" | tr -d '[:space:]')" in
-            2) printf '%s' "$v6"; return 0 ;;
-            3) read -p "请输入连接地址: " manual; printf '%s' "${manual:-$v4}"; return 0 ;;
-            *) printf '%s' "$v4"; return 0 ;;
-        esac
-    fi
-    if [ -n "$v4" ]; then
-        _info "检测到公网 IPv4: ${v4}（单栈 VPS，已自动使用）"
-        printf '%s' "$v4"
+    list=$(_local_public_addrs 2>/dev/null || true)
+    total=$(printf '%s\n' "$list" | awk 'NF' | wc -l)
+    total=$((total + 0))
+    if [ "$total" -eq 1 ]; then
+        addr=$(printf '%s\n' "$list" | awk 'NF {print $1; exit}')
+        family=IPv4
+        [[ "$addr" == *:* ]] && family=IPv6
+        _info "检测到本机公网 ${family}: ${addr}（唯一地址，已自动使用）"
+        printf '%s' "$addr"
         return 0
     fi
-    if [ -n "$v6" ]; then
-        _info "检测到公网 IPv6: ${v6}（单栈 VPS，已自动使用）"
-        printf '%s' "$v6"
+    if [ "$total" -gt 1 ]; then
+        _info "检测到本机公网地址 ${total} 个"
+        echo "请选择客户端连接地址:" >&2
+        i=0
+        while IFS=$'\t' read -r addr mark; do
+            [ -n "$addr" ] || continue
+            i=$((i + 1))
+            family=IPv4
+            [[ "$addr" == *:* ]] && family=IPv6
+            if [ "$mark" = "primary" ]; then
+                echo "  ${i}) ${family}  ${addr}（已出网）" >&2
+            else
+                echo "  ${i}) ${family}  ${addr}" >&2
+            fi
+        done <<< "$list"
+        echo "  $((i + 1))) 手动输入 IP 或域名" >&2
+        default_addr=$(printf '%s\n' "$list" | awk -F'\t' '$2 == "primary" {print $1; exit}')
+        [ -n "$default_addr" ] || default_addr=$(printf '%s\n' "$list" | awk 'NF {print $1; exit}')
+        read -p "请选择 [1-$((i + 1))] (回车默认: ${default_addr}): " choice
+        choice=$(printf '%s' "$choice" | tr -d '[:space:]')
+        if [ -z "$choice" ]; then
+            printf '%s' "$default_addr"
+            return 0
+        fi
+        if [ "$choice" = "$((i + 1))" ]; then
+            read -p "请输入连接地址: " manual
+            printf '%s' "${manual:-$default_addr}"
+            return 0
+        fi
+        if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "$i" ]; then
+            addr=$(printf '%s\n' "$list" | awk 'NF' | sed -n "${choice}p" | cut -f1)
+            printf '%s' "$addr"
+            return 0
+        fi
+        _warn "编号无效，使用默认地址: ${default_addr}"
+        printf '%s' "$default_addr"
         return 0
     fi
     _warn "未能自动检测公网 IPv4 / IPv6。"
@@ -1846,7 +1944,7 @@ case "$INIT_SYSTEM" in
     *) export SERVICE_FILE="" ;;
 esac
 
-export -f _info _success _warn _warning _error _flock_wait _url_encode _url_decode _ws_path_with_early_data _cert_sha256_hex _tls_insecure_params _get_public_ip _conn_ipv4 _conn_ipv6 _choose_connect_addr _detect_init_system _sync_system_time _release_install_cache _atomic_modify_json _atomic_modify_json_locked _atomic_modify_yaml _atomic_modify_yaml_locked _with_state_lock _state_write_allowed _manage_service _pkg_install _get_proxy_field _add_node_to_yaml _add_node_to_yaml_locked _remove_node_from_yaml _remove_node_from_yaml_locked _find_proxy_name _nft_ensure_base _nft_delete_rules_by_comment _nft_port_expr _nft_apply_redirect_rule _nft_can_redirect _save_nftables_rules _remove_nftables_rules _node_cc_flag _node_cc_name _node_region_name_ok _node_region_detect _node_region _node_machine_id_random _node_machine_id _node_name_taken _node_default_name _node_name_replace_port
+export -f _info _success _warn _warning _error _flock_wait _url_encode _url_decode _ws_path_with_early_data _cert_sha256_hex _tls_insecure_params _get_public_ip _conn_ipv4 _conn_ipv6 _local_addr_ipv4_usable _local_addr_ipv6_usable _local_global_addrs _local_public_addrs _choose_connect_addr _detect_init_system _sync_system_time _release_install_cache _atomic_modify_json _atomic_modify_json_locked _atomic_modify_yaml _atomic_modify_yaml_locked _with_state_lock _state_write_allowed _manage_service _pkg_install _get_proxy_field _add_node_to_yaml _add_node_to_yaml_locked _remove_node_from_yaml _remove_node_from_yaml_locked _find_proxy_name _nft_ensure_base _nft_delete_rules_by_comment _nft_port_expr _nft_apply_redirect_rule _nft_can_redirect _save_nftables_rules _remove_nftables_rules _node_cc_flag _node_cc_name _node_region_name_ok _node_region_detect _node_region _node_machine_id_random _node_machine_id _node_name_taken _node_default_name _node_name_replace_port
 
 export -f _time_is_container _time_probe_ntp _time_core_ntp_logs _time_core_ntp_verdict _time_ntp_source_rejected _time_mark_verify_window _time_confirm_core_ntp _time_has_ss2022 _time_prepare_ntp_config _time_prepare_ntp_config_locked _time_diagnostics _time_menu
 
@@ -6818,13 +6916,20 @@ _camouflage_dns_ips() {
     printf '%s\n' "$ips" | awk 'NF' | sort -u
 }
 
+# 伪装域名允许解析到本机任意公网地址：多 IP 主机把域名指向第二个 IPv4/IPv6 是正常用法。
+# _local_public_addrs 只在主脚本里定义，单测只抽取伪装块时会缺失，故保留 declare -F 守卫。
 _camouflage_local_ips() {
     local ips=""
-    if declare -F _conn_ipv4 >/dev/null 2>&1; then
-        ips=$(_conn_ipv4 2>/dev/null || true)
-    fi
-    if declare -F _conn_ipv6 >/dev/null 2>&1; then
-        ips="${ips}"$'\n'"$(_conn_ipv6 2>/dev/null || true)"
+    if declare -F _local_public_addrs >/dev/null 2>&1; then
+        # 该函数已并入出网探测结果，无需再单独探测一次
+        ips=$(_local_public_addrs 2>/dev/null | awk -F'\t' 'NF {print $1}' || true)
+    else
+        if declare -F _conn_ipv4 >/dev/null 2>&1; then
+            ips=$(_conn_ipv4 2>/dev/null || true)
+        fi
+        if declare -F _conn_ipv6 >/dev/null 2>&1; then
+            ips="${ips}"$'\n'"$(_conn_ipv6 2>/dev/null || true)"
+        fi
     fi
     [ -n "${server_ip:-}" ] && ips="${ips}"$'\n'"${server_ip}"
     printf '%s\n' "$ips" | awk 'NF' | sort -u
@@ -9648,7 +9753,8 @@ _modify_node() {
         2)
             current=$(jq -r --arg tag "$tag" '.[$tag].clientServer // empty' "$METADATA_FILE")
             [ -n "$current" ] || current=$(_get_proxy_field "$proxy_name" '.server // ""')
-            read -r -p "请输入新的客户端连接地址 (当前: ${current}): " value
+            _info "当前客户端连接地址: ${current:-未记录}"
+            value=$(_choose_connect_addr "$current")
             value=$(_normalize_client_server "$value")
             [ -n "$value" ] && [[ "$value" != *[[:space:]]* ]] && [[ "$value" != *"://"* ]] || { _error "连接地址格式无效，请只输入 IP 或域名。"; return 1; }
             _info "客户端连接地址: ${current} -> ${value}"
