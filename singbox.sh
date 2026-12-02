@@ -6,7 +6,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:
 umask 077
 
 # 基础路径定义
-export SCRIPT_VERSION="123"
+export SCRIPT_VERSION="124"
 export DEFAULT_SNI="www.amd.com"
 export WS_EARLY_DATA_SIZE="2560"
 export WS_EARLY_DATA_HEADER="Sec-WebSocket-Protocol"
@@ -1953,6 +1953,9 @@ BATCH_MODE=false
 VIEW_LINKS_TMP=""
 _cleanup_main_temp_files() {
     [ -z "${VIEW_LINKS_TMP:-}" ] || rm -f -- "$VIEW_LINKS_TMP"
+    # 面板退出（含 [13] 更新脚本后的 exit）顺手清掉被中断的核心更新残留；
+    # SIGKILL/OOM 拦不住，由下一次更新或下次退出时的扫描兜底。
+    _sweep_singbox_core_leftovers >/dev/null 2>&1 || true
 }
 trap _cleanup_main_temp_files EXIT
 # 依赖安装
@@ -2087,6 +2090,56 @@ _write_singbox_core_lock() {
     fi
 }
 
+# 核心更新被 Ctrl+C / 断连 / OOM 打断时，会在 $(dirname "$SINGBOX_BIN") 留下
+# 接近核心大小的 .sing-box.new / .sing-box.rollback 文件。两种命名都带 PID，
+# 清理时据此判活：只动已死进程和本进程的残留，另一个仍在运行的面板实例
+# 正在使用的回滚副本不能被删掉。
+_singbox_core_leftover_pid() {
+    local name="${1##*/}"
+    case "$name" in
+        .sing-box.new.*|.sing-box.rollback.*) ;;
+        *) return 1 ;;
+    esac
+    name="${name#.sing-box.new.}"
+    name="${name#.sing-box.rollback.}"
+    printf '%s' "${name%%.*}"
+}
+
+_sweep_singbox_core_leftovers() {
+    local core_dir leftover owner stale_dir stale_pid status=0
+    core_dir="$(dirname "${SINGBOX_BIN:-/usr/local/bin/sing-box}")"
+    if [ -d "$core_dir" ]; then
+        for leftover in "$core_dir"/.sing-box.new.* "$core_dir"/.sing-box.rollback.*; do
+            [ -e "$leftover" ] || [ -L "$leftover" ] || continue
+            owner=$(_singbox_core_leftover_pid "$leftover")
+            if [[ "$owner" =~ ^[0-9]+$ ]] && [ "$owner" != "$$" ] && kill -0 "$owner" 2>/dev/null; then
+                continue
+            fi
+            rm -f -- "$leftover" || status=1
+        done
+    fi
+    # 解压临时目录只在下次安装时才会被扫到，且 PID 复用时会被永久跳过；
+    # 这里按同样的判活规则连同本进程残留一起收掉。
+    for stale_dir in /var/tmp/.singbox-install.*; do
+        [ -d "$stale_dir" ] || continue
+        stale_pid=""
+        [ -s "${stale_dir}/.active" ] && stale_pid=$(cat "${stale_dir}/.active" 2>/dev/null)
+        if [[ "$stale_pid" =~ ^[0-9]+$ ]] && [ "$stale_pid" != "$$" ] && kill -0 "$stale_pid" 2>/dev/null; then
+            continue
+        fi
+        rm -rf -- "$stale_dir" || status=1
+    done
+    return "$status"
+}
+
+# 旧核回滚副本优先生成同目录硬链接：与旧核共享 inode，换核窗口内不会额外
+# 占用一份核心磁盘（128M 容器里接近 90MB）；文件系统不支持时退回整文件复制。
+_stage_singbox_core_backup() {
+    local backup="$1" source="$2"
+    ln -- "$source" "$backup" 2>/dev/null && return 0
+    cp -p "$source" "$backup"
+}
+
 _install_sing_box() {
     local requested_version="${1:-latest}"
     local api_url requested_label
@@ -2164,18 +2217,9 @@ _install_sing_box() {
 
     local temp_dir extracted_bin expected actual staged_bin digest_file extracted_version
     mkdir -p /var/tmp || { _error "创建安装临时目录失败。"; return 1; }
-    # 上一次安装若被 OOM/SIGKILL 终止，退出清理不会执行。只清理本脚本
-    # 使用的精确目录，避免残留的 90MB 二进制继续挤占容器内存配额。
-    local stale_dir stale_pid
-    for stale_dir in /var/tmp/.singbox-install.*; do
-        [ -d "$stale_dir" ] || continue
-        stale_pid=""
-        [ -s "${stale_dir}/.active" ] && stale_pid=$(cat "${stale_dir}/.active" 2>/dev/null)
-        if [ -n "$stale_pid" ] && kill -0 "$stale_pid" 2>/dev/null; then
-            continue
-        fi
-        rm -rf -- "$stale_dir"
-    done
+    # 上一次安装若被 OOM/SIGKILL 终止，退出清理不会执行；先按 PID 判活收掉
+    # 整核大小的暂存/回滚残留与陈旧的解压目录，再开始本轮安装。
+    _sweep_singbox_core_leftovers >/dev/null 2>&1 || true
     temp_dir=$(mktemp -d /var/tmp/.singbox-install.XXXXXX) || { _error "创建临时目录失败。"; return 1; }
     printf '%s\n' "$$" > "${temp_dir}/.active"
     digest_file="${temp_dir}/.archive.sha256"
@@ -2245,7 +2289,7 @@ _install_sing_box() {
     fi
 
     mkdir -p "$(dirname "$SINGBOX_BIN")" || { rm -rf "$temp_dir"; return 1; }
-    staged_bin=$(mktemp "$(dirname "$SINGBOX_BIN")/.sing-box.new.XXXXXX") || { rm -rf "$temp_dir"; return 1; }
+    staged_bin=$(mktemp "$(dirname "$SINGBOX_BIN")/.sing-box.new.$$.XXXXXX") || { rm -rf "$temp_dir"; return 1; }
     rm -f -- "$staged_bin"
     if ! mv -f -- "$extracted_bin" "$staged_bin"; then
         # /var/tmp 与安装目录通常位于同一文件系统；跨文件系统时再退回
@@ -2261,11 +2305,16 @@ _install_sing_box() {
     if [ -f "$SINGBOX_BIN" ]; then
         SINGBOX_UPDATE_HAD_OLD="true"
         SINGBOX_UPDATE_BACKUP="$(dirname "$SINGBOX_BIN")/.sing-box.rollback.$$"
-        cp -p "$SINGBOX_BIN" "$SINGBOX_UPDATE_BACKUP" || {
+        # 旧核回滚副本优先用硬链接，换核窗口内不再多占一份核心磁盘。
+        _stage_singbox_core_backup "$SINGBOX_UPDATE_BACKUP" "$SINGBOX_BIN" || {
             rm -f "$staged_bin"; rm -rf "$temp_dir"; return 1;
         }
     fi
+    # 从这次 mv 起磁盘上的核心路径已属于新核，旧核只存在于回滚副本里；
+    # 中断处理据此判断是否需要恢复旧核。
+    SINGBOX_UPDATE_INFLIGHT=1
     if ! mv -f "$staged_bin" "$SINGBOX_BIN"; then
+        SINGBOX_UPDATE_INFLIGHT=0
         rm -f "$staged_bin" "$SINGBOX_UPDATE_BACKUP"
         rm -rf "$temp_dir"
         return 1
@@ -2284,11 +2333,13 @@ _rollback_singbox_binary() {
         rm -f "$SINGBOX_BIN"
     fi
     SINGBOX_UPDATE_BACKUP=""
+    SINGBOX_UPDATE_INFLIGHT=0
 }
 
 _commit_singbox_binary() {
     [ -n "${SINGBOX_UPDATE_BACKUP:-}" ] && rm -f "$SINGBOX_UPDATE_BACKUP"
     SINGBOX_UPDATE_BACKUP=""
+    SINGBOX_UPDATE_INFLIGHT=0
 }
 
 _install_cloudflared() {
@@ -10103,6 +10154,20 @@ _install_or_update_singbox() {
     esac
 }
 
+# 核心更新被 Ctrl+C / SSH 断连打断时，不能让新核停在半验证状态，也不能把
+# 旧核副本留在磁盘：先恢复旧核，再清掉本轮残留，最后按传统方式退出脚本。
+_singbox_core_update_abort() {
+    local rc="${1:-130}"
+    trap - EXIT INT TERM
+    if [ "${SINGBOX_UPDATE_INFLIGHT:-0}" = "1" ]; then
+        _rollback_singbox_binary >/dev/null 2>&1 || true
+        _warn "核心更新被中断，已恢复旧核心；如需让运行中的服务立即回到旧核心，请重启主服务。"
+    fi
+    _sweep_singbox_core_leftovers >/dev/null 2>&1 || true
+    trap _cleanup_main_temp_files EXIT
+    exit "$rc"
+}
+
 # 执行 sing-box 核心的安装/更新
 _do_update_singbox() {
     local install_target="${1:-latest}"
@@ -10115,22 +10180,28 @@ _do_update_singbox() {
         *) _error "无效的 sing-box 安装目标: ${install_target}"; return 1 ;;
     esac
 
+    # 历史中断留下的整核大小残留先收掉，避免与本次下载叠加占满磁盘。
+    _sweep_singbox_core_leftovers >/dev/null 2>&1 || true
+    trap '_singbox_core_update_abort 130' INT
+    trap '_singbox_core_update_abort 143' TERM
+
     _info "--- 安装/更新 Sing-box 核心 ---"
     # 更新核心时复用已验证的依赖缓存，避免在 128M 容器中再次触发 apk
     # 的高峰内存占用；缓存缺项时 _install_dependencies 仍会自愈安装。
     _install_dependencies
     if ! _install_sing_box "$install_target"; then
         _error "Sing-box 核心安装/更新失败。"
+        trap - INT TERM
         return 1
     fi
 
     _success "sing-box 核心已暂存，正在执行配置和服务验证。"
     if [ ! -f "${CONFIG_FILE}" ] || [ ! -f "${CLASH_YAML_FILE}" ]; then
         _info "检测到主配置文件缺失，正在初始化..."
-        _initialize_config_files || { _rollback_singbox_binary; return 1; }
+        _initialize_config_files || { _rollback_singbox_binary; trap - INT TERM; return 1; }
     fi
     _init_relay_config
-    _ensure_relay_config || { _rollback_singbox_binary; return 1; }
+    _ensure_relay_config || { _rollback_singbox_binary; trap - INT TERM; return 1; }
     _secure_state_permissions
 
     local check_result
@@ -10138,6 +10209,7 @@ _do_update_singbox() {
         _error "新核心未通过 config.json + relay.json 组合校验，正在恢复旧核心："
         echo "$check_result"
         _rollback_singbox_binary
+        trap - INT TERM
         return 1
     fi
 
@@ -10148,6 +10220,7 @@ _do_update_singbox() {
         _error "新核心启动失败，正在恢复旧核心。"
         _rollback_singbox_binary
         if [ -x "$SINGBOX_BIN" ]; then _manage_service restart >/dev/null 2>&1 || true; fi
+        trap - INT TERM
         return 1
     fi
 
@@ -10157,6 +10230,7 @@ _do_update_singbox() {
             _manage_service stop >/dev/null 2>&1 || true
             _rollback_singbox_binary
             if [ -x "$SINGBOX_BIN" ]; then _manage_service restart >/dev/null 2>&1 || true; fi
+            trap - INT TERM
             return 1
         fi
         _secure_state_permissions
@@ -10167,6 +10241,7 @@ _do_update_singbox() {
     else
         _success "[主] 服务已使用最新稳定核心 v${SINGBOX_STAGED_VERSION:-未知} 启动，更新已提交。"
     fi
+    trap - INT TERM
 }
 
 # [安装/更新 Xray 核心] — 双模态：未装就装、已装就更新
