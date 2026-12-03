@@ -553,9 +553,12 @@ _save_nftables_rules() {
     fi
 }
 
-# 原子修改 JSON (与主脚本 singbox.sh 保持一致，不静默吞掉 jq 错误)
+# 原子修改 JSON。必须与 singbox.sh 保持同一契约：file、filter 之后可跟 jq
+# 参数（--arg / --argjson 等）。任一加载顺序下，主菜单写 metadata 与中转改
+# 配置都要能成功，不能用无 --arg 的实现覆盖主脚本同名函数。
 _atomic_modify_json() {
     local file="$1" filter="$2"
+    shift 2
     [ ! -f "$file" ] && return 1
     local acquired="false" tmp rc=0
     if [ "${SINGBOXLITE_LOCK_HELD:-0}" != "1" ]; then
@@ -563,7 +566,7 @@ _atomic_modify_json() {
         acquired="true"
     fi
     tmp=$(_make_same_dir_tmp "$file") || rc=1
-    if [ "$rc" -eq 0 ] && jq "$filter" "$file" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$file"; then
+    if [ "$rc" -eq 0 ] && jq "$@" "$filter" "$file" > "$tmp" && jq empty "$tmp" >/dev/null 2>&1 && chmod 600 "$tmp" && mv -f "$tmp" "$file"; then
         :
     else
         _error "修改JSON失败: $file"
@@ -793,6 +796,53 @@ _restart_checked() {
     fi
 }
 
+# 与主脚本一致：start/restart 前若缺少 systemd/OpenRC 服务文件则补齐。
+# 独立运行进阶脚本时，主脚本的 _ensure_service_files 可能不在当前进程，这里提供同等兜底。
+_relay_ensure_service_files() {
+    if declare -f _ensure_service_files >/dev/null 2>&1; then
+        _ensure_service_files
+        return $?
+    fi
+    [ -z "$INIT_SYSTEM" ] && _detect_init_system
+    if [ "$INIT_SYSTEM" = systemd ]; then
+        local unit="${SERVICE_FILE:-/etc/systemd/system/sing-box.service}"
+        if [ ! -f "$unit" ]; then
+            local mem_limit_mb=0
+            declare -f _get_mem_limit >/dev/null 2>&1 && mem_limit_mb=$(_get_mem_limit)
+            [ -n "$mem_limit_mb" ] && [ "$mem_limit_mb" -gt 0 ] 2>/dev/null || mem_limit_mb=256
+            _info "正在创建 systemd 服务文件..."
+            cat > "$unit" <<EOF
+[Unit]
+Description=sing-box service
+Documentation=https://sing-box.sagernet.org
+After=network.target nss-lookup.target
+
+[Service]
+Environment="GOMEMLIMIT=${mem_limit_mb}MiB"
+ExecStart=${SINGBOX_BIN} run -c ${MAIN_CONFIG_FILE} -c ${RELAY_CONFIG_FILE}
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=infinity
+
+[Install]
+WantedBy=multi-user.target
+EOF
+            systemctl daemon-reload
+            systemctl enable sing-box >/dev/null 2>&1 || true
+            _success "systemd 服务创建并启用成功。"
+        fi
+    elif [ "$INIT_SYSTEM" = openrc ]; then
+        local unit="${SERVICE_FILE:-/etc/init.d/sing-box}"
+        if [ ! -f "$unit" ] && declare -f _create_service_files >/dev/null 2>&1; then
+            _create_service_files || return 1
+        elif [ ! -f "$unit" ]; then
+            _error "OpenRC 服务文件缺失，请先通过主菜单 [15] 安装核心。"
+            return 1
+        fi
+    fi
+    return 0
+}
+
 # 服务管理
 _manage_service() {
     local action="$1"
@@ -801,6 +851,9 @@ _manage_service() {
     # 如果检测到中转专用服务文件，则使用单机中转模式
     [ -f "/etc/systemd/system/sing-box-relay.service" ] && service_pkg="sing-box-relay"
 
+    if [[ "$action" == "restart" || "$action" == "start" ]]; then
+        _relay_ensure_service_files || return 1
+    fi
     _info "执行服务操作: $action ($service_pkg)..."
     case "$INIT_SYSTEM" in
         systemd)
@@ -2043,7 +2096,7 @@ _finalize_relay_setup() {
     echo -e "\n  ${CYAN}【请选择本机的 [中转入口] 协议】${NC}"
     echo -e "    ${GREEN}[1]${NC} VLESS + TCP + Reality + Vision"
     echo -e "    ${GREEN}[2]${NC} VLESS + TCP (明文)"
-    echo -e "    ${GREEN}[3]${NC} VLESS + XHTTP + Reality (Xray)"
+    echo -e "    ${GREEN}[3]${NC} VLESS + XHTTP + Reality (Xray / Biao-Box)"
     echo -e "    ${GREEN}[4]${NC} Hysteria2 (sing-box)"
     echo -e "    ${GREEN}[5]${NC} TUICv5 (sing-box)"
     echo -e "    ${GREEN}[6]${NC} AnyTLS (sing-box)"
@@ -2060,7 +2113,7 @@ _finalize_relay_setup() {
     case "$relay_choice" in
         1) relay_type="vless-reality" ;;
         2) relay_type="vless-tcp" ;;
-        3) relay_type="vless-xhttp-reality"; relay_engine="xray" ;;
+        3) relay_type="vless-xhttp-reality" ;;
         4) relay_type="hysteria2"; relay_engine="sing-box"; listen_network="udp" ;;
         5) relay_type="tuic"; relay_engine="sing-box"; listen_network="udp" ;;
         6) relay_type="anytls"; relay_engine="sing-box" ;;
@@ -2071,7 +2124,9 @@ _finalize_relay_setup() {
         11) relay_type="vless-ws-tls" ;;
         *) _error "无效选项"; return 1 ;;
     esac
-    if [ -z "$relay_engine" ]; then
+    if [ "$relay_type" = "vless-xhttp-reality" ]; then
+        _relay_select_xhttp_engine || return 1
+    elif [ -z "$relay_engine" ]; then
         if [ -x "$SINGBOX_BIN" ] && [ -x "$RELAY_XRAY_BIN" ] && [ -s "$RELAY_XRAY_CONFIG" ]; then
             echo "  [1] sing-box  [2] Xray"
             read -r -p "  请选择中转核心 [1-2]: " engine_choice || return 1
@@ -2080,6 +2135,11 @@ _finalize_relay_setup() {
         elif [ -x "$RELAY_XRAY_BIN" ] && [ -s "$RELAY_XRAY_CONFIG" ]; then relay_engine="xray"
         else _error "请先安装 sing-box 或 Xray 核心"; return 1
         fi
+    fi
+    if [ "$relay_type" = "vless-xhttp-reality" ] && [ "$relay_engine" = "sing-box" ] && ! _relay_core_is_biaobox; then
+        _error "官方 sing-box 不能作为 XHTTP 中转引擎，已禁止创建。"
+        _info "请前往主菜单 [15] → [3] 安装自维护版 Biao-Box，或改选 Xray。"
+        return 1
     fi
     if [ "$relay_engine" = "xray" ]; then
         _relay_xray_ready && _init_xray_relay_state || return 1
@@ -2264,12 +2324,6 @@ _finalize_relay_setup() {
         link="vless://${uuid}@${link_ip}:${relay_client_port}?encryption=none&security=tls&sni=$(_url_encode "$entrance_sni")&type=ws&host=$(_url_encode "$entrance_sni")&path=$(_url_encode "$ws_path")#$(_url_encode "$node_name")"
     elif [ "$relay_type" == "vless-xhttp-reality" ]; then
         local uuid raw_keys pk sid
-        uuid=$("$RELAY_XRAY_BIN" uuid) || return 1
-        raw_keys=$("$RELAY_XRAY_BIN" x25519) || return 1
-        pk=$(printf '%s\n' "$raw_keys" | awk 'NR==1 {print $NF}')
-        pbk=$(printf '%s\n' "$raw_keys" | awk 'NR==2 {print $NF}')
-        sid=$(openssl rand -hex 8) || return 1
-        if [ -z "$pk" ] || [ -z "$pbk" ]; then _error "Xray Reality 密钥生成失败"; return 1; fi
         xhttp_path="/$(openssl rand -hex 6)" || return 1
         read -r -p "  请输入 XHTTP 路径 (回车默认 ${xhttp_path}): " custom_path || return 1
         xhttp_path="${custom_path:-$xhttp_path}"
@@ -2277,9 +2331,30 @@ _finalize_relay_setup() {
             _error "XHTTP 路径须以 / 开头，且不能包含空白、? 或 #"
             return 1
         fi
-        xray_inbound=$(jq -n --arg t "$inbound_tag" --argjson p "$listen_port" --arg u "$uuid" --arg sn "$entrance_sni" --arg pk "$pk" --arg sid "$sid" --arg path "$xhttp_path" \
-            '{tag:$t,listen:"::",port:$p,protocol:"vless",settings:{clients:[{id:$u,flow:""}],decryption:"none"},streamSettings:{network:"xhttp",security:"reality",realitySettings:{show:false,dest:($sn + ":443"),xver:0,serverNames:[$sn],privateKey:$pk,shortIds:[$sid]},xhttpSettings:{path:$path}}}') || return 1
-        link="vless://${uuid}@${link_ip}:${listen_port}?security=reality&encryption=none&pbk=$(_url_encode "$pbk")&fp=chrome&type=xhttp&mode=auto&path=$(_url_encode "$xhttp_path")&sni=$(_url_encode "$entrance_sni")&sid=${sid}&support-x25519mlkem768=true#$(_url_encode "$node_name")"
+        # Xray XHTTP 会把路径规范成带尾斜杠；服务端与分享/Clash 必须一致，否则客户端 404。
+        if [ "$relay_engine" = xray ] && [[ "$xhttp_path" != */ ]]; then
+            xhttp_path="${xhttp_path}/"
+        fi
+        if [ "$relay_engine" = xray ]; then
+            uuid=$("$RELAY_XRAY_BIN" uuid) || return 1
+            raw_keys=$("$RELAY_XRAY_BIN" x25519) || return 1
+            pk=$(printf '%s\n' "$raw_keys" | awk 'NR==1 {print $NF}')
+            pbk=$(printf '%s\n' "$raw_keys" | awk 'NR==2 {print $NF}')
+            sid=$(openssl rand -hex 8) || return 1
+            if [ -z "$pk" ] || [ -z "$pbk" ]; then _error "Xray Reality 密钥生成失败"; return 1; fi
+            xray_inbound=$(jq -n --arg t "$inbound_tag" --argjson p "$listen_port" --arg u "$uuid" --arg sn "$entrance_sni" --arg pk "$pk" --arg sid "$sid" --arg path "$xhttp_path" \
+                '{tag:$t,listen:"::",port:$p,protocol:"vless",settings:{clients:[{id:$u,flow:""}],decryption:"none"},streamSettings:{network:"xhttp",security:"reality",realitySettings:{show:false,dest:($sn + ":443"),xver:0,serverNames:[$sn],privateKey:$pk,shortIds:[$sid]},xhttpSettings:{path:$path}}}') || return 1
+        else
+            uuid=$("$SINGBOX_BIN" generate uuid) || return 1
+            keypair=$("$SINGBOX_BIN" generate reality-keypair) || return 1
+            pk=$(printf '%s\n' "$keypair" | awk '/PrivateKey/ {print $2}')
+            pbk=$(printf '%s\n' "$keypair" | awk '/PublicKey/ {print $2}')
+            sid=$("$SINGBOX_BIN" generate rand --hex 8) || return 1
+            if [ -z "$pk" ] || [ -z "$pbk" ] || [ -z "$sid" ]; then _error "Biao-Box Reality 密钥生成失败"; return 1; fi
+            inbound_json=$(jq -n --arg t "$inbound_tag" --argjson p "$listen_port" --arg u "$uuid" --arg sn "$entrance_sni" --arg pk "$pk" --arg sid "$sid" --arg path "$xhttp_path" \
+                '{type:"vless",tag:$t,listen:"::",listen_port:$p,users:[{uuid:$u,flow:""}],tls:{enabled:true,server_name:$sn,alpn:["h2"],reality:{enabled:true,handshake:{server:$sn,server_port:443},private_key:$pk,short_id:[$sid]}},transport:{type:"xhttp",path:$path,mode:"auto"}}') || return 1
+        fi
+        link="vless://${uuid}@${link_ip}:${listen_port}?security=reality&encryption=none&pbk=$(_url_encode "$pbk")&fp=chrome&type=xhttp&mode=stream-one&path=$(_url_encode "$xhttp_path")&sni=$(_url_encode "$entrance_sni")&sid=${sid}&support-x25519mlkem768=true#$(_url_encode "$node_name")"
     elif [ "$relay_type" = "vless-tcp" ] && [ "$relay_engine" = xray ]; then
         local uuid
         uuid=$("$RELAY_XRAY_BIN" uuid) || return 1
@@ -2316,7 +2391,7 @@ _finalize_relay_setup() {
         inbound_json=$(jq -n --arg t "$inbound_tag" --arg p "$listen_port" --arg u "$uuid" --arg f "$flow" --arg sn "$entrance_sni" --arg pk "$pk" --arg sid "$sid" \
             '{"type":"vless","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"uuid":$u,"flow":$f}],"tls":{"enabled":true,"server_name":$sn,"reality":{"enabled":true,"handshake":{"server":$sn,"server_port":443},"private_key":$pk,"short_id":[$sid]}}}')
              
-        link="vless://${uuid}@${link_ip}:${listen_port}?encryption=none&flow=${flow}&security=reality&sni=${entrance_sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#$(_url_encode "${node_name}")"
+        link="vless://${uuid}@${link_ip}:${listen_port}?encryption=none&flow=${flow}&security=reality&sni=${entrance_sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp&support-x25519mlkem768=true#$(_url_encode "${node_name}")"
         
     elif [ "$relay_type" == "hysteria2" ]; then
         local password=$($SINGBOX_BIN generate rand --hex 16)
@@ -2444,8 +2519,18 @@ _finalize_relay_setup() {
         proxy_json=$(jq -n --arg n "$node_name" --arg s "$relay_server_ip" --argjson p "$relay_client_port" --arg u "$uuid" --arg sn "$entrance_sni" --arg path "$ws_path" \
             '{name:$n,type:"vless",server:$s,port:$p,uuid:$u,encryption:"none",tls:true,udp:true,sni:$sn,network:"ws","ws-opts":{path:$path,headers:{Host:$sn}}}') || { _cleanup_pending_relay_assets "$inbound_tag" "$listen_port" "" "$cert_path" "$key_path"; return 1; }
     elif [ "$relay_type" == "vless-xhttp-reality" ]; then
-        local uuid=$(printf '%s' "$xray_inbound" | jq -r '.settings.clients[0].id')
-        local sid=$(printf '%s' "$xray_inbound" | jq -r '.streamSettings.realitySettings.shortIds[0]')
+        local uuid sid
+        if [ "$relay_engine" = xray ]; then
+            uuid=$(printf '%s' "$xray_inbound" | jq -r '.settings.clients[0].id')
+            sid=$(printf '%s' "$xray_inbound" | jq -r '.streamSettings.realitySettings.shortIds[0]')
+        else
+            uuid=$(printf '%s' "$inbound_json" | jq -r '.users[0].uuid')
+            sid=$(printf '%s' "$inbound_json" | jq -r '.tls.reality.short_id[0]')
+        fi
+        if [ -z "$uuid" ] || [ "$uuid" = "null" ] || [ -z "$sid" ] || [ "$sid" = "null" ] || [ -z "$pbk" ]; then
+            _error "无法导出 XHTTP 中转的 UUID / Reality 参数"
+            return 1
+        fi
         proxy_json=$(jq -n --arg n "$node_name" --arg s "$relay_server_ip" --arg p "$listen_port" --arg u "$uuid" --arg sn "$entrance_sni" --arg pbk "$pbk" --arg sid "$sid" --arg path "$xhttp_path" \
             '{name:$n,type:"vless",server:$s,port:($p|tonumber),uuid:$u,encryption:"none",tls:true,servername:$sn,alpn:["h2"],network:"xhttp","client-fingerprint":"chrome","reality-opts":{"public-key":$pbk,"short-id":$sid,"support-x25519mlkem768":true},"xhttp-opts":{path:$path,mode:"stream-one"}}') || return 1
     elif [ "$relay_type" = "vless-tcp" ]; then
@@ -2471,7 +2556,7 @@ _finalize_relay_setup() {
         local sid=$(echo "$inbound_json" | jq -r '.tls.reality.short_id[0]')
         local pbk=$(echo "$keypair" | awk '/PublicKey/ {print $2}')
         proxy_json=$(jq -n --arg n "$node_name" --arg s "$relay_server_ip" --arg p "$listen_port" --arg u "$uuid" --arg sn "$sn" --arg pbk "$pbk" --arg sid "$sid" --arg flow "$flow" \
-            '{name:$n,type:"vless",server:$s,port:($p|tonumber),uuid:$u,tls:true,udp:true,network:"tcp",flow:$flow,servername:$sn,"client-fingerprint":"chrome","reality-opts":{"public-key":$pbk,"short-id":$sid}}')
+            '{name:$n,type:"vless",server:$s,port:($p|tonumber),uuid:$u,tls:true,udp:true,network:"tcp",flow:$flow,servername:$sn,"client-fingerprint":"chrome","reality-opts":{"public-key":$pbk,"short-id":$sid,"support-x25519mlkem768":true}}')
     elif [ "$relay_type" == "hysteria2" ]; then
         local password=$(echo "$inbound_json" | jq -r '.users[0].password')
         local sn=$(echo "$inbound_json" | jq -r '.tls.server_name')
@@ -2572,7 +2657,7 @@ _finalize_relay_setup() {
     metadata=$(jq -n --arg link "$link" --arg created "$(date '+%Y-%m-%d %H:%M:%S')" --arg relay_type "$relay_type" \
         --arg landing_type "$dest_label" --arg landing_addr "${dest_addr}:${dest_port}" --arg node_name "$node_name" \
         --argjson listen_port "$listen_port" --argjson client_port "$relay_client_port" --arg hop "${port_range:-}" \
-        '{link:$link,created_at:$created,relay_type:$relay_type,landing_type:$landing_type,landing_addr:$landing_addr,node_name:$node_name,listen_port:$listen_port,client_port:$client_port} | if $hop != "" then .port_hopping=$hop else . end') || true
+        '{link:$link,created_at:$created,engine:"sing-box",relay_type:$relay_type,landing_type:$landing_type,landing_addr:$landing_addr,node_name:$node_name,listen_port:$listen_port,client_port:$client_port} | if $hop != "" then .port_hopping=$hop else . end') || true
     tmp=$(_make_same_dir_tmp "$LINKS_FILE") || true
     if [ -z "$metadata" ] || [ -z "$tmp" ] || ! jq --arg tag "$inbound_tag" --argjson meta "$metadata" '.[$tag] = $meta' "$LINKS_FILE" > "$tmp" \
         || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$LINKS_FILE" || ! _add_node_to_relay_yaml "$proxy_json" \
@@ -2742,8 +2827,13 @@ _view_relays() {
             echo -e "      本机回源端口: $(printf '%s' "$metadata" | jq -r '.listen_port // "未知"')"
         fi
         if [ "$relay_type" = "vless-xhttp-reality" ]; then
-            echo -e "      公网端口: $(printf '%s' "$metadata" | jq -r '.listen_port // "未知"') (Xray)"
-            echo -e "      本机桥接: 127.0.0.1:$(printf '%s' "$metadata" | jq -r '.bridge_port // "未知"') (sing-box)"
+            local xhttp_engine
+            xhttp_engine=$(printf '%s' "$metadata" | jq -r '.engine // "unknown"')
+            if [ "$xhttp_engine" = "xray" ]; then
+                echo -e "      公网端口: $(printf '%s' "$metadata" | jq -r '.listen_port // "未知"') (Xray)"
+            else
+                echo -e "      本机监听: $(printf '%s' "$metadata" | jq -r '.listen_port // "未知"') (Biao-Box)"
+            fi
         fi
         echo -e "      落地目标: ${landing_info}"
         [ -n "$link" ] && echo -e "      分享链接: ${CYAN}${link}${NC}"
@@ -2782,7 +2872,7 @@ _clear_all_relays() {
     local LINKS_FILE="${RELAY_AUX_DIR}/relay_links.json"
     local txn_dir cleanup_rows relay_tags failed="false" xray_tags="" direct_tags="" legacy_present=false xray_present=false
     direct_tags=$(jq -r 'to_entries[]? | select(.value.engine == "xray" and .value.xray_outbound_tag != null) | .key' "$LINKS_FILE" 2>/dev/null || true)
-    xray_tags=$(jq -r 'to_entries[]? | select(.value.relay_type == "vless-xhttp-reality" and .value.engine != "xray") | .key' "$LINKS_FILE" 2>/dev/null || true)
+    xray_tags=$(jq -r 'to_entries[]? | select(.value.relay_type == "vless-xhttp-reality" and .value.engine == "xray" and (.value.xray_outbound_tag == null)) | .key' "$LINKS_FILE" 2>/dev/null || true)
     [ -z "$xray_tags$direct_tags" ] || { xray_present=true; _relay_xray_ready || return 1; }
     if jq -e '.route.rules[]? | select((.outbound? // "") | startswith("relay-out-"))' "$CONFIG_FILE" >/dev/null 2>&1; then
         legacy_present=true
@@ -2827,7 +2917,7 @@ _clear_all_relays() {
 
     relay_tags=$(jq -c '[
         (.route.rules[]? | select(((.outbound? // "") | startswith("relay-out-"))) | .inbound),
-        (.inbounds[]? | select((.tag? // "") | test("^(vless-reality|vless-ws-tls|hysteria2|tuic|anytls|shadowsocks)-in-[0-9]+$")) | .tag)
+        (.inbounds[]? | select((.tag? // "") | test("^(vless-reality|vless-xhttp-reality|vless-ws-tls|hysteria2|tuic|anytls|shadowsocks)-in-[0-9]+$")) | .tag)
     ] | unique' "$CONFIG_FILE" 2>/dev/null)
     [ -n "$relay_tags" ] || relay_tags='[]'
 
@@ -3015,12 +3105,15 @@ _delete_relay() {
     in_tag=$(echo "$selected_rule" | jq -r '.inbound')
     out_tag=$(echo "$selected_rule" | jq -r '.outbound')
     relay_port=$(jq -r --arg tag "$in_tag" '.inbounds[]? | select(.tag == $tag) | .listen_port' "$CONFIG_FILE" | head -n 1)
-    local is_xhttp="false"
-    if [ -f "$LINKS_FILE" ] && [ "$(jq -r --arg tag "$in_tag" '.[$tag].relay_type // empty' "$LINKS_FILE")" = "vless-xhttp-reality" ]; then
-        is_xhttp="true"
-        relay_port=$(jq -r --arg tag "$in_tag" '.[$tag].listen_port // empty' "$LINKS_FILE")
-        _relay_xray_ready || return 1
-        jq -e --arg tag "$in_tag" '.inbounds[]? | select(.tag == $tag)' "$RELAY_XRAY_CONFIG" >/dev/null 2>&1 || { _error "Xray 入口配置缺失，已取消删除"; return 1; }
+    local is_xhttp="false" relay_engine_meta=""
+    if [ -f "$LINKS_FILE" ]; then
+        relay_engine_meta=$(jq -r --arg tag "$in_tag" '.[$tag].engine // empty' "$LINKS_FILE")
+        if [ "$(jq -r --arg tag "$in_tag" '.[$tag].relay_type // empty' "$LINKS_FILE")" = "vless-xhttp-reality" ]             && [ "$relay_engine_meta" != "sing-box" ]; then
+            is_xhttp="true"
+            relay_port=$(jq -r --arg tag "$in_tag" '.[$tag].listen_port // empty' "$LINKS_FILE")
+            _relay_xray_ready || return 1
+            jq -e --arg tag "$in_tag" '.inbounds[]? | select(.tag == $tag)' "$RELAY_XRAY_CONFIG" >/dev/null 2>&1 || { _error "Xray 入口配置缺失，已取消删除"; return 1; }
+        fi
     fi
     if ! _valid_port "$relay_port"; then
         _error "无法确认该中转入口端口，已取消删除以避免误操作"
@@ -3213,11 +3306,15 @@ _modify_relay_port() {
     inbound_type=$(jq -r --arg t "$in_tag" '.inbounds[] | select(.tag == $t) | .type' "$CONFIG_FILE")
     [[ "$inbound_type" == "hysteria2" || "$inbound_type" == "tuic" ]] && listen_network="udp"
     local LINKS_FILE="${RELAY_AUX_DIR}/relay_links.json"
-    local is_xhttp="false"
-    if [ -f "$LINKS_FILE" ] && [ "$(jq -r --arg t "$in_tag" '.[$t].relay_type // empty' "$LINKS_FILE")" = "vless-xhttp-reality" ]; then
-        is_xhttp="true"
-        old_port=$(jq -r --arg t "$in_tag" '.[$t].listen_port // empty' "$LINKS_FILE")
-        _valid_port "$old_port" && _relay_xray_ready || return 1
+    local is_xhttp="false" relay_engine_meta=""
+    if [ -f "$LINKS_FILE" ]; then
+        relay_engine_meta=$(jq -r --arg t "$in_tag" '.[$t].engine // empty' "$LINKS_FILE")
+        if [ "$(jq -r --arg t "$in_tag" '.[$t].relay_type // empty' "$LINKS_FILE")" = "vless-xhttp-reality" ] \
+            && [ "$relay_engine_meta" != "sing-box" ]; then
+            is_xhttp="true"
+            old_port=$(jq -r --arg t "$in_tag" '.[$t].listen_port // empty' "$LINKS_FILE")
+            _valid_port "$old_port" && _relay_xray_ready || return 1
+        fi
     fi
     
     while true; do
@@ -4713,6 +4810,59 @@ _port_forward_menu() {
     done
 }
 
+
+
+# 当前 sing-box 是否为自维护 Biao-Box。
+_relay_core_is_biaobox() {
+    [ -x "$SINGBOX_BIN" ] || return 1
+    local ver
+    ver=$("$SINGBOX_BIN" version 2>/dev/null | head -n 1)
+    printf '%s' "$ver" | grep -Eqi 'biaobox|Biao-Box'
+}
+
+_relay_xray_is_installed() {
+    [ -x "$RELAY_XRAY_BIN" ]
+}
+
+# 中转 XHTTP 只允许 Xray 或 Biao-Box；官方 sing-box 必须拦截。
+_relay_select_xhttp_engine() {
+    local have_biao=false have_xray=false engine_choice=""
+    _relay_core_is_biaobox && have_biao=true
+    _relay_xray_is_installed && have_xray=true
+    if [ "$have_biao" = true ] && [ "$have_xray" = true ]; then
+        echo "  [1] 自维护 Biao-Box  [2] Xray"
+        read -r -p "  请选择 XHTTP 中转核心 [1-2]: " engine_choice || return 1
+        case "$engine_choice" in
+            1) relay_engine="sing-box" ;;
+            2) relay_engine="xray" ;;
+            *) _error "无效核心选项"; return 1 ;;
+        esac
+    elif [ "$have_biao" = true ]; then
+        relay_engine="sing-box"
+        _info "将使用自维护 Biao-Box 创建 XHTTP 中转入口。"
+    elif [ "$have_xray" = true ]; then
+        relay_engine="xray"
+        _info "将使用 Xray 创建 XHTTP 中转入口。"
+    else
+        if [ -x "$SINGBOX_BIN" ] && ! _relay_core_is_biaobox; then
+            local ver
+            ver=$("$SINGBOX_BIN" version 2>/dev/null | head -n 1)
+            _error "官方 sing-box（${ver:-未知}）不能作为 XHTTP 中转引擎，已禁止创建。"
+        else
+            _error "创建 XHTTP 中转入口需要自维护 Biao-Box 或 Xray 核心。"
+        fi
+        _info "请前往主菜单 [15] → [3] 安装自维护版 Biao-Box，或 [16] 安装 Xray。"
+        return 1
+    fi
+    if [ "$relay_engine" = "sing-box" ] && ! _relay_core_is_biaobox; then
+        local ver
+        ver=$("$SINGBOX_BIN" version 2>/dev/null | head -n 1)
+        _error "当前/所选引擎是官方 sing-box（${ver:-未知}），无法创建 XHTTP 中转入口。"
+        _info "请前往主菜单 [15] → [3] 安装自维护版 Biao-Box，或改选 Xray。"
+        return 1
+    fi
+    return 0
+}
 
 _require_relay_core() {
     if [ ! -x "$SINGBOX_BIN" ]; then

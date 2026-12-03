@@ -2,7 +2,7 @@
 
 一套面向 Linux 服务器的 sing-box + Xray 双核心管理脚本，提供节点创建、服务管理、落地/中转、第三方节点导入、端口转发、Argo 隧道和 Clash/Mihomo 配置输出。
 
-当前文档按以下脚本版本整理：`singbox.sh v30`、`advanced_relay.sh v21`、`xray_manager.sh v3.1.6`。
+当前文档按以下脚本版本整理：`singbox.sh v36`、`advanced_relay.sh`（与主脚本一同维护）、`xray_manager.sh v3.1.8`。
 
 > 脚本需要 root 权限。请仅在拥有管理权或明确授权的服务器和网络中使用。
 
@@ -19,7 +19,7 @@
 
 - sing-box 与 Xray 双核心可独立安装、更新和运行。
 - 节点创建、查看、删除、端口修改、批量创建和分享链接输出。
-- VLESS、Trojan、Hysteria2、TUIC、AnyTLS、Shadowsocks、SOCKS5 等协议管理。
+- VLESS、Trojan、Hysteria2、TUIC、AnyTLS、Shadowsocks、SOCKS5 等协议管理。主脚本新增 **VLESS + XHTTP + Reality**（需自维护核心 [Biao-Box](https://github.com/0xdabiaoge/sblite-core)）。
 - VLESS-WS / Trojan-WS 的 Argo 临时隧道和固定隧道。
 - 支持本机节点 Token 与第三方落地节点两种接入流程，并可选择多种中转入口协议。
 - nftables 内核转发与 sing-box 用户态转发双引擎，按实际权限自动选择。
@@ -59,18 +59,21 @@ sb
 
 首次启动会安装基础依赖并初始化状态文件，但不会强制同时安装两个核心。请按需要使用主菜单 `[15]` 安装/更新 sing-box，使用 `[16]` 安装/更新 Xray。
 
-`[15]` 进入后可选择：
+`[15]` 进入「安装/更新核心」后可选择：
 
-1. 安装/更新 sing-box 最新稳定版。
-2. 安装固定版 `1.14.4`。安装成功后会写入持久版本锁，后续通过此菜单只能安装脚本指定的固定版。
+1. 安装/更新官方最新稳定版（来自 [SagerNet/sing-box](https://github.com/SagerNet/sing-box) 的 `latest` 稳定发布，当前为 `v1.14.7`）。不写入版本锁，之后仍可通过此选项跟随官方新的稳定版。预发布（例如 `v1.15.0-alpha.x`）不会被当作最新稳定版。
+2. 安装官方锁定版 `v1.14.7`（按 SagerNet 发布标签安装）。成功后写入持久官方锁，之后拒绝通过 `[1]` 升级官方核心，但仍可确认后改装 `[3]` 自维护版。
+3. 安装自维护版（来自 [Biao-Box](https://github.com/0xdabiaoge/sblite-core) 的最新稳定发布，始终拉取当时仓库中的最新稳定版，不锁定某一产品号）。这不是官方锁定，也不再使用「固定版」称呼 Biao-Box。安装后支持 VLESS + XHTTP + Reality。发现方式会依次尝试 GitHub Releases 列表、`/releases/latest`、稳定标签对应的 `/releases/tags/<tag>`，以及文档约定的资产直链和 `sha256sums.txt`，以便在 Releases 列表 API 为空时仍能安装。
 
-已锁定 `1.13.21` 的机器，先通过 `[13]` 更新脚本，确认结果显示「固定核心目标：v1.14.4」，再按提示重新打开主脚本。进入 `[15]` 后，「当前版本」显示已安装的核心版本，「[2] 安装固定版」显示本次安装目标。选择 `[2]` 后，核心通过配置校验并启动成功，版本锁才会更新为 `1.14.4`。
+**VLESS + XHTTP + Reality 必须使用 Biao-Box**。官方 sing-box 没有 XHTTP 传输，无法启动该入站。安装自维护版时，脚本会把下载的 `biao-box` 安装为 `/usr/local/bin/sing-box`，并额外创建 `/usr/local/bin/biao-box` 符号链接。改为官方核心时会去掉该符号链接，以免混淆。如果 `config.json` 或 `relay.json` 里已经部署了 XHTTP 入站，`[15] → [1]` 官方最新和 `[15] → [2]` 官方锁定都会在替换官方二进制之前提示并拒绝切换；删除这些入站后才允许切回官方核心。Biao-Box 是基于官方 sing-box v1.14.7 的独立维护衍生作品，产品版本从 `1.0.0` 起算，仓库地址目前仍为 [0xdabiaoge/sblite-core](https://github.com/0xdabiaoge/sblite-core)。
 
-固定版锁定状态会显示在主菜单的 sing-box 版本旁。固定版和最新版都会校验官方发布标签、资产名称、SHA-256 摘要、二进制实际版本以及现有 `config.json + relay.json` 组合配置；任一步失败都不会提交新核心。
+已锁定旧官方核心（例如 `1.13.21` / `1.14.4`）的机器，先通过 `[13]` 更新脚本，确认结果显示「官方锁定目标：v1.14.7」，再按提示重新打开主脚本。进入 `[15]` 后可用 `[2]` 安装并更新官方锁定版；官方升级 `[1]` 仍被拒绝，`[3]` 仍可改装自维护版。较早脚本把 Biao-Box 产品号 `1.0.0` 写入锁文件的情况不会再被当成官方锁。
+
+官方锁定状态会显示在主菜单的核心版本旁（`[官方锁定]`）。官方路径校验 SagerNet 发布标签、`sing-box-*-linux-*.tar.gz` 资产、SHA-256、二进制 `sing-box version` 以及现有 `config.json + relay.json`；自维护路径校验 Biao-Box 最新稳定发布标签、`biao-box-linux-*.tar.gz` 资产、SHA-256、二进制产品名和版本。两条路径都不会交叉使用对方的安装包。任一步失败都不会提交新核心。Biao-Box 的产品版本不能与官方 sing-box 版本号直接比较；Snell v6 等功能门槛按其所基于的上游版本（当前为 1.14.7）判断，因此官方 1.14.7 与基于该上游的 Biao-Box 都可以使用这些功能。
 
 子脚本缺失时，主脚本会从同一仓库下载，并在覆盖或执行前检查 HTTPS 来源、非空内容、Bash shebang 和语法。
 
-主菜单 `[13] 更新脚本` 会先下载并校验四个脚本，再逐个比较内容。四个组件都相同时会提示「四个脚本组件内容均无变化」；存在变化时会列出实际替换的组件，同一脚本版本号下的内容更新也会生效。替换过程中失败时会回滚本次改动。结果会显示主脚本路径和固定核心目标，按屏幕最后给出的命令重新打开脚本即可。
+主菜单 `[13] 更新脚本` 会先下载并校验四个脚本，再逐个比较内容。四个组件都相同时会提示「四个脚本组件内容均无变化」；存在变化时会列出实际替换的组件，同一脚本版本号下的内容更新也会生效。替换过程中失败时会回滚本次改动。结果会显示主脚本路径、官方锁定目标和自维护版当前发布，按屏幕最后给出的命令重新打开脚本即可。
 
 ## 主菜单
 
@@ -90,20 +93,21 @@ sb
 | 配置与更新 | 12 | 检查配置文件 |
 |  | 13 | 更新脚本 |
 |  | 14 | DNS 设置 |
-| 核心管理 | 15 | 安装/更新 sing-box 核心 |
+| 核心管理 | 15 | 安装/更新核心（官方最新稳定版 / 官方锁定版 / 自维护 Biao-Box） |
 |  | 16 | 安装/更新 Xray 核心 |
 |  | 17 | 卸载脚本 |
 | 进阶功能 | 18 | 落地/中转/第三方节点导入/端口转发 |
 |  | 19 | Xray 节点管理 |
 | 退出 | 0 | 退出脚本 |
 
-`[5] 修改节点` 会按实际协议显示可用项目。所有主节点均可修改名称、客户端连接地址、端口和认证信息；Reality 可更新伪装域名并轮换密钥，TLS 类节点可更新 SNI、自签证书或自定义证书，WebSocket/gRPC 可修改传输路径，Hysteria2 还可调整混淆、端口跳跃和客户端带宽。保存时会统一校验 sing-box 配置并同步元数据、分享链接与 Clash/Mihomo 配置，失败则自动回滚。
+`[5] 修改节点` 会按实际协议显示可用项目。所有主节点均可修改名称、客户端连接地址、端口和认证信息；Reality 可更新伪装域名并轮换密钥，VLESS + XHTTP + Reality 还可修改 XHTTP 路径，TLS 类节点可更新 SNI、自签证书或自定义证书，WebSocket/gRPC 可修改传输路径，Hysteria2 还可调整混淆、端口跳跃和客户端带宽。保存时会统一校验 sing-box 配置并同步元数据、分享链接与 Clash/Mihomo 配置，失败则自动回滚。
 
 ## sing-box 节点协议
 
 | 菜单 | 协议 | 说明 |
 | ---: | --- | --- |
 | 1 | VLESS + TCP + Reality + Vision | `type=tcp`、`security=reality`、`flow=xtls-rprx-vision` |
+| 13 | VLESS + XHTTP + Reality | 需 Biao-Box；服务端 `mode=auto`，客户端链接与 Clash/Mihomo YAML 为 `network: xhttp`、`mode: stream-one`、`alpn: [h2]`、`support-x25519mlkem768: true`；`flow` 必须为空，不要叠加 Vision 或 mux |
 | 2 | VLESS + WebSocket + TLS | 支持自签名或自备证书，可输出直连/CF 场景配置 |
 | 3 | Trojan + WebSocket + TLS | 支持自签名或自备证书，可输出直连/CF 场景配置 |
 | 4 | VLESS + gRPC + TLS | 支持 gRPC TLS 节点创建 |
@@ -114,7 +118,7 @@ sb
 | 9 | 纯 VLESS + TCP | 无 TLS/Reality；新版 Xray 客户端拒绝公网地址，可改选 sing-box 客户端核心 |
 | 10 | SOCKS5 | 本机创建的是用户名/密码认证节点 |
 | 11 | 批量创建 | 支持多协议组合、端口规划、冲突检查和整批回滚 |
-| 12 | Snell v6 | 直连，需 sing-box 1.14.0 或以上稳定版，使用 TCP 监听并支持 UDP 转发 |
+| 12 | Snell v6 | 直连，需具备 sing-box 1.14.0 或以上能力的核心（Biao-Box 1.0.0 基于 1.14.7，可以使用）；使用 TCP 监听并支持 UDP 转发 |
 
 Snell v6 新建节点采用 `mode: default`，自动生成独立 PSK。通过主菜单查看节点可获取 sing-box／v2rayN 自定义 JSON 和 Surge 配置行，Clash Verge Rev 可使用共享 `clash.yaml`（Mihomo 1.19.34 或以上）。JSON 的本地代理默认监听 `127.0.0.1:10808`，如端口已被占用，可修改导出的本地监听端口。重置 PSK 后需重新导入客户端配置。
 
@@ -192,14 +196,14 @@ sing-box 中 HTTPS 代理的出站类型仍为 `http`，通过 `tls.enabled: tru
 
 - VLESS + TCP + Reality + Vision（sing-box 或 Xray）
 - VLESS + TCP（sing-box 或 Xray；明文入口；新版 Xray 客户端会拒绝公网地址）
-- VLESS + XHTTP + Reality（Xray）
+- VLESS + XHTTP + Reality（中转入口可选 Xray 或自维护 Biao-Box；官方 sing-box 禁止。服务端 `mode=auto`，分享链接与 Clash/Mihomo YAML 为 `mode=stream-one`，`flow` 为空）
 - VLESS + WebSocket + TLS（sing-box 或 Xray；可由 Cloudflare 代理域名回源）
 - Hysteria2（可选 Salamander QUIC 混淆和端口跳跃；混淆密码会同步写入分享链接与 Clash/Mihomo 配置）
 - TUIC v5
 - AnyTLS
 - Shadowsocks `aes-128-gcm`、`aes-256-gcm`、`2022-blake3-aes-128-gcm`、`2022-blake3-aes-256-gcm`（sing-box 或 Xray）
 
-Reality + Vision、纯 VLESS + TCP、VLESS + WebSocket + TLS 和上述四种 Shadowsocks 入口在两种核心均已安装时会询问中转核心；仅安装其中一种时自动使用已安装的核心。Xray 入口由 Xray 直接完成落地出站和路由。Hysteria2、TUIC、AnyTLS 继续使用 sing-box。Xray 的 SS2022 依赖准确的系统时间。
+Reality + Vision、纯 VLESS + TCP、VLESS + WebSocket + TLS 和上述四种 Shadowsocks 入口在两种核心均已安装时会询问中转核心；仅安装其中一种时自动使用已安装的核心。XHTTP 入口在已安装 Biao-Box 与 Xray 时会询问引擎；只装其中一种时自动使用该引擎；若当前或所选引擎是官方 sing-box 则提示并拒绝创建。Xray 入口由 Xray 直接完成落地出站和路由。Hysteria2、TUIC、AnyTLS 继续使用 sing-box。Xray 的 SS2022 依赖准确的系统时间。
 
 WS/TLS 中转入口需填写客户端连接地址、Cloudflare 对外 HTTPS 端口、本机监听端口、Cloudflare 代理域名、WebSocket 路径及回源证书。客户端连接地址填写橙云域名；使用优选 IP 时，SNI 和 WS Host 仍填写橙云域名。可将同一域名的 `/ws0`、`/ws1` 等路径通过 Cloudflare Origin Rules 分别回源至本机不同端口；脚本生成的分享链接与 Clash 配置使用 Cloudflare 对外端口，本机入站监听各自的回源端口。脚本可复制现有证书与私钥，或生成自签证书；Cloudflare Full (strict) 需要匹配域名的受信任证书或 Cloudflare Origin CA 证书，自签证书只能配合 Full。复制的证书在续签后不会自动同步，需重新导入更新后的文件。Xray 26.10.31 已对 WebSocket 传输发出弃用提示，因此长期使用 WS/TLS 入口更建议选择 sing-box 核心。
 
@@ -254,7 +258,9 @@ sing-box 用户态 UDP 转发的性能通常低于 nftables，但适合没有 ne
 
 Xray 与 sing-box 使用独立的服务和 JSON 配置，但共享 `/usr/local/etc/sing-box/clash.yaml`。删除和修改节点时只处理归属于目标节点的 YAML 项，避免误删另一核心的同名或相邻配置。
 仅安装 Xray 时，Xray 管理器会先初始化这份共享 YAML；以后安装 sing-box 会复用已有的非空文件，并将新节点追加到同一配置中。
-Mihomo 的 `support-x25519mlkem768` 是客户端配置字段，不写入 Xray 服务端 JSON。Xray 管理器和中转脚本创建的 VLESS + XHTTP + Reality 节点会在共享 YAML 的 `reality-opts` 中写入该字段，也会在分享链接中附加 `support-x25519mlkem768=true`，供支持此扩展参数的 Mihomo 或订阅转换器使用。其他由 Xray 管理器新建且生成 YAML 的 Reality 节点也会带上此字段。已有分享链接和经第三方聚合工具生成的 YAML 不会自动改写，需要手动给旧链接补参数后重新转换，或重新创建节点。不同客户端与转换器对扩展参数的处理可能不同；请以实际转换结果和连通测试为准。
+
+Xray 26 起，freedom 出站默认拉黑来自代理入站的私网目标（RFC1918、回环、链路本地、CGNAT 等）。这是安全默认，公网服务器应保持关闭，以免客户端探测或访问本机内网。Docker、实验室或内网落地（例如 Reality / XHTTP 回源到 `172.17.0.1` 上的源站）需要显式打开：进入 Xray 管理菜单 `[10] 配置私网目标出站`，选择允许。也可在持有状态锁的脚本环境中调用 `_xray_set_allow_private_targets on|off`。开关写入 `/usr/local/etc/xray/outbound-policy.json`，默认 `allow_private_targets` 为 `false`；初始化、启动和重启都会按该文件重放到 freedom 的 `finalRules`，不会因重启丢失，也不会在未开启时放宽默认策略。开启后仅允许上述常见私网网段，不会放开全部保留地址。使用完毕后建议改回禁止。
+Mihomo 的 `support-x25519mlkem768` 是客户端配置字段，不写入 Xray 或 Biao-Box 的服务端 JSON。从 v35 / Xray 管理器 v3.1.8 起，主脚本、中转脚本和 Xray 管理器新建的 Reality 节点（包括 Biao-Box 的 VLESS + XHTTP + Reality、VLESS + TCP + Reality，以及 Xray 的 TCP / gRPC / XHTTP Reality）都会在分享链接中附加 `support-x25519mlkem768=true`，并在会写入的 Clash/Mihomo YAML 的 `reality-opts` 中设为 `true`。这是默认导出，不是服务端开关。该字段让 Mihomo 在 ClientHello 中保留 `X25519MLKEM768` 密钥份额：Xray 26.9.8+ 的 Reality 入站要求这一份额，Biao-Box 服务端同样接受。Reality 认证密钥本身仍是 X25519 ECDH（优先独立 X25519 份额，否则用混合份额中的 X25519 部分），与当前 Xray 客户端一致。主脚本修改已有 Reality 节点时会把该字段补进 YAML，并重写分享链接；不会批量改写旧链接或经第三方聚合工具生成的 YAML。不同客户端与转换器对扩展参数的处理可能不同；请以实际转换结果和连通测试为准。Any-Reality 仍不写入 Mihomo YAML。Trojan + XHTTP + Reality 仍不写入 Mihomo YAML，只在分享链接中携带该扩展参数，供支持它的 Xray 客户端使用。
 
 ## IPv6
 
@@ -274,10 +280,12 @@ Mihomo 的 `support-x25519mlkem768` 是客户端配置字段，不写入 Xray �
 | `/usr/local/etc/sing-box/relay.json` | 中转和用户态端口转发配置 |
 | `/usr/local/etc/sing-box/clash.yaml` | sing-box/Xray 共享客户端配置 |
 | `/usr/local/etc/sing-box/metadata.json` | 主节点元数据和分享链接 |
-| `/usr/local/etc/sing-box/core-version.lock` | sing-box 固定版的持久版本锁，记录最近一次成功安装的固定版本 |
+| `/usr/local/etc/sing-box/core-version.lock` | 官方锁定版的持久版本锁，记录最近一次成功安装的官方锁定版本（当前目标为 1.14.7） |
 | `/usr/local/etc/sing-box/relay_links.json` | 中转链路元数据和分享链接 |
 | `/usr/local/etc/sing-box/relay_pf.json` | 端口转发规则、转发引擎和域名解析记录 |
 | `/usr/local/etc/xray/config.json` | Xray 服务端配置 |
+| `/usr/local/etc/xray/outbound-policy.json` | Xray 私网出站开关（默认禁止） |
+| `/usr/local/etc/xray/metadata.json` | Xray 节点元数据和分享链接 |
 | `/run/singboxlite/xray.pid` | direct 模式下由主脚本、Xray 管理器和中转脚本共用的 Xray PID 文件 |
 | `/var/log/sing-box.log` | sing-box 日志 |
 | `/var/log/singbox_argo.log` | Argo 日志 |
@@ -474,3 +482,38 @@ Mihomo 的 `support-x25519mlkem768` 是客户端配置字段，不写入 Xray �
 - sing-box 固定核心从 `1.13.21` 更新至 `1.14.4`。已锁定旧版的机器可通过 `[15] → [2]` 安装新固定版，核心通过配置检查并成功启动后才会更新版本锁。
 - 新增 Snell v6 直连节点，默认使用 `mode: default` 并为每条节点生成独立 PSK。支持 TCP 监听、UDP 转发，以及 Mihomo YAML、sing-box 自定义 JSON 和 Surge 配置行导出。Mihomo 客户端需使用 `1.19.34` 或以上版本。
 - `[13] 更新脚本` 现在会逐个比较四个组件的内容。内容相同时提示无变化，有变化时列出实际替换的组件。更新结果会显示主脚本路径和固定核心目标，方便在重新打开脚本前核对。
+
+### 2026.12.03
+
+- 主菜单 `[15] → [3]` 安装自维护 Biao-Box 时改为始终拉取 `0xdabiaoge/sblite-core` 的最新稳定版，不再把某一产品号（例如 `v1.0.0`）当成安装目标。菜单和脚本更新提示也不再展示锁定产品号。发现最新稳定版时，会依次尝试 GitHub Releases 列表中的最高 `vX.Y.Z`、`/releases/latest`、稳定标签对应的 `/releases/tags/<tag>`，以及文档约定的资产直链和 `sha256sums.txt`，以便在 Releases 列表 API 为空时仍能安装。官方锁仍然只阻止 `[1]`，不会挡住 `[3]`。
+- 主脚本版本号 `35` → `36`。
+
+- 恢复并拆分主菜单 `[15]`：`[1]` 安装/更新官方最新稳定版（SagerNet/sing-box，跟随 latest，当前 v1.14.7）；`[2]` 安装官方锁定版 v1.14.7；`[3]` 安装自维护版 Biao-Box（`0xdabiaoge/sblite-core` 最新稳定版，不锁定某一产品号），不再称作固定版，也不占用官方锁。`SINGBOX_FIXED_VERSION` 恢复为官方锁定目标 `1.14.7`。
+- 官方锁只阻止 `[1]` 官方升级；锁定后仍可确认并改装 `[3]` 自维护版。安装官方核心时校验 SagerNet 资产与 `sing-box version`；安装自维护版时校验 `biao-box-*` 资产与 Biao-Box 产品名，两条路径不交叉使用安装包。
+- 主脚本版本号 `31` → `32`。
+- 若 `config.json` 或 `relay.json` 已部署 XHTTP 入站，从 Biao-Box 改装回官方最新或官方锁定版会在替换官方二进制之前提示并拒绝；删除这些入站后才允许切换。
+- 中转菜单 `[3]` VLESS + XHTTP + Reality 入口对 Xray 和自维护 Biao-Box 开放；官方 sing-box 仍禁止。两种允许的引擎服务端使用 `mode=auto`，分享链接与 Clash YAML 使用 `mode=stream-one`、空 flow。
+- 主脚本版本号 `32` → `33`。
+- 中转 XHTTP 的 Clash/Mihomo YAML 按引擎读取 UUID 与 Reality short-id：Xray 从 Xray 入站提取，Biao-Box 从 sing-box 入站提取，避免 Biao-Box 节点写出空 short-id 导致 Reality 失败。
+- Xray 的 VLESS/Trojan + XHTTP 路径在写入服务端配置、分享链接和 Clash YAML 时统一补齐尾斜杠，与 Xray 26 的路径校验一致，避免客户端请求 404。
+- 主脚本版本号 `33` → `34`。
+- 默认导出 `support-x25519mlkem768`：主脚本的 VLESS + XHTTP + Reality、VLESS + TCP + Reality 以及 Any-Reality 分享链接，中转里原先漏掉的 Biao-Box / 官方核心 VLESS + Reality 入口，以及 Xray 管理器中 TCP / gRPC Reality（含 Trojan）分享链接，都与已有的 XHTTP 导出对齐。Clash/Mihomo YAML 同步写入该字段；修改主节点时也会补上。Biao-Box 服务端本身已接受带 MLKEM 份额的 ClientHello，无需新的核心产品版本。
+- 主脚本版本号 `34` → `35`；Xray 管理器 `3.1.7` → `3.1.8`。
+
+- 主脚本 `start`/`restart` 前若缺失 systemd/OpenRC 服务文件，会先调用 `_ensure_service_files` 补齐，避免全新主机创建节点时因 `Unit sing-box.service not found` 整笔回滚。已有服务文件不重写。
+- Argo 固定隧道在确认 Public Hostname 之后改为按回车继续（`_read_continue_key` 读完整行）。原先 `read -n 1` 会把随后的换行留给下一个输入，自定义节点名称被吃掉而落到默认名。其它“按任意键继续”的暂停同样改为按回车，避免回车残留进入后续菜单。
+- 主脚本版本号 `30` → `31`。
+
+- `advanced_relay.sh` 的 `_atomic_modify_json` 与主脚本统一契约，支持 `--arg` / `--argjson`。先加载中转库再添加本机节点时，元数据写入不再因 `$tag` 未定义而整笔回滚。
+- 修复 Argo 固定隧道 Token 提取正则：原先只接受 base64url 字符，会截掉官方 Token 末尾的 `=` 填充或在 `+` `/` 处提前截断，导致 cloudflared 报 Token 无效。现在同时识别 JWT 与标准 Base64 Token，并仍可从安装命令中抽出 Token。
+- Xray 管理器新增 `[10] 配置私网目标出站`：默认保持 Xray 26 禁止私网出站的安全策略；Docker / 内网场景可显式开启，策略写入 `outbound-policy.json` 并在启动、重启时重放。
+- 修复 Xray 纯 VLESS + TCP 创建事务在管道或命令替换去掉末尾换行时，把可选输入的 EOF 误当成失败并回滚的问题。
+- 自维护核心对外产品名改为 **Biao-Box**，随后产品版本改为从 `v1.0.0` 起算，`version` 输出为 `Biao-Box version 1.0.0`。安装包与二进制名为 `biao-box`，发布标签为 `v1.0.0`。GitHub 仓库名仍为 `sblite-core`。代码基于官方 sing-box v1.14.7，不是官方版本。
+- `[15]` 安装/更新菜单与相关校验已切换到 Biao-Box 产品名、`vX.Y.Z` 标签和 `biao-box-*` 资产名。已安装旧版 `1.14.7-sblite.1` 或 `1.14.7-biaobox.1` 的机器需要先更新脚本，再安装新固定版。
+- Snell v6 等按核心版本判断的功能改为使用上游能力版本：Biao-Box 1.0.0 视为具备 sing-box 1.14.7 的能力，不会因产品号 1.0.0 被拒绝。
+
+### 2026.12.02
+
+- 主脚本新增 VLESS + XHTTP + Reality（菜单 [13]），服务端 `mode=auto`，分享链接与 Clash/Mihomo YAML 使用 `mode=stream-one`，`flow` 为空。
+- 核心安装/更新改为下载自维护核心固定版 `1.14.7-sblite.1`（当时产品名为 sblite-core）。官方 sing-box 不能运行该 XHTTP 入站。
+- 修正 Xray 管理器中 VLESS + XHTTP + Reality 分享链接原先写 `mode=auto`、与 YAML 的 `stream-one` 不一致的问题。

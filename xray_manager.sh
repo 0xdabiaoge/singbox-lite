@@ -4,7 +4,7 @@ umask 077
 # xray_manager.sh — Xray-core 节点管理子脚本
 # 与 singbox.sh 共存，共享 clash.yaml
 # ============================================================
-XRAY_SCRIPT_VERSION="3.1.6"
+XRAY_SCRIPT_VERSION="3.1.8"
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 
 # --- 路径定义 ---
@@ -12,6 +12,7 @@ XRAY_BIN="/usr/local/bin/xray"
 XRAY_DIR="/usr/local/etc/xray"
 XRAY_CONFIG="${XRAY_DIR}/config.json"
 XRAY_METADATA="${XRAY_DIR}/metadata.json"
+XRAY_OUTBOUND_POLICY="${XRAY_DIR}/outbound-policy.json"
 XRAY_RUN_DIR="/run/singboxlite"
 XRAY_PID_FILE="${XRAY_RUN_DIR}/xray.pid"
 XRAY_LEGACY_PID_FILE="/run/xray/xray.pid"
@@ -249,8 +250,9 @@ _ensure_xray_dependencies() {
 # --- Xray 专用原子 JSON 修改 ---
 _xray_atomic_modify_json() {
         local file="$1" filter="$2"
+        shift 2
         [ ! -f "$file" ] && return 1
-        local tmp tmp_stub
+        local tmp tmp_stub test_out
         # Xray 新版本会按文件扩展名识别配置格式；候选配置必须保留 .json
         # 后缀。但 BusyBox mktemp 要求模板以 XXXXXX 结尾，不支持 GNU
         # mktemp 的任意后缀写法。先在同一受保护目录中占用随机文件名，
@@ -261,16 +263,18 @@ _xray_atomic_modify_json() {
             rm -f -- "$tmp_stub"
             return 1
         fi
-        if ! jq "$filter" "$file" > "$tmp" || ! jq empty "$tmp" >/dev/null 2>&1; then
+        if ! jq "$@" "$filter" "$file" > "$tmp" || ! jq empty "$tmp" >/dev/null 2>&1; then
             _error "修改JSON失败: $file"
             rm -f -- "$tmp"
             return 1
         fi
-        if [ "$file" = "$XRAY_CONFIG" ] && [ -x "$XRAY_BIN" ] && \
-           ! "$XRAY_BIN" run -test -config "$tmp" >/dev/null 2>&1; then
-            _error "Xray 配置校验失败，原配置保持不变。"
-            rm -f -- "$tmp"
-            return 1
+        if [ "$file" = "$XRAY_CONFIG" ] && [ -x "$XRAY_BIN" ]; then
+            test_out=$("$XRAY_BIN" run -test -config "$tmp" 2>&1) || {
+                _error "Xray 配置校验失败，原配置保持不变。"
+                [ -n "$test_out" ] && echo "$test_out" >&2
+                rm -f -- "$tmp"
+                return 1
+            }
         fi
         chmod 600 "$tmp"
         mv -f -- "$tmp" "$file"
@@ -397,7 +401,7 @@ EOF
 _xray_add_node_to_yaml() {
         local proxy_json="$1"
         local name proxy_file
-        name=$(echo "$proxy_json" | jq -er '.name | select(type == "string" and length > 0)') || return 1
+        name=$(echo "$proxy_json" | jq -er '.name | select(type == "string" and length > 0)') || { _error "节点名称无效，无法写入 clash.yaml。"; return 1; }
         [ -f "$CLASH_YAML_FILE" ] || { _error "共享 clash.yaml 不存在。"; return 1; }
         export XRAY_NODE_NAME="$name"
         if ${YQ_BINARY} eval -e '.proxies[]? | select(.name == env(XRAY_NODE_NAME))' "$CLASH_YAML_FILE" >/dev/null 2>&1; then
@@ -406,6 +410,7 @@ _xray_add_node_to_yaml() {
         fi
         proxy_file=$(mktemp "${XRAY_DIR}/.proxy.XXXXXX") || return 1
         if ! printf '%s\n' "$proxy_json" | ${YQ_BINARY} -P > "$proxy_file"; then
+            _error "节点 YAML 转换失败。"
             rm -f -- "$proxy_file"
             return 1
         fi
@@ -756,8 +761,10 @@ _validate_xray_config() {
     [ -f "$XRAY_CONFIG" ] || { _error "Xray 配置不存在。"; return 1; }
     jq empty "$XRAY_CONFIG" >/dev/null 2>&1 || { _error "Xray 配置不是有效 JSON。"; return 1; }
     [ -x "$XRAY_BIN" ] || return 0
-    "$XRAY_BIN" run -test -config "$XRAY_CONFIG" >/dev/null 2>&1 || {
+    local test_out
+    test_out=$("$XRAY_BIN" run -test -config "$XRAY_CONFIG" 2>&1) || {
         _error "Xray 配置校验失败。"
+        [ -n "$test_out" ] && echo "$test_out" >&2
         return 1
     }
 }
@@ -765,6 +772,7 @@ _validate_xray_config() {
 _manage_xray_service() {
     local action="$1"
     if [[ "$action" == "start" || "$action" == "restart" ]]; then
+        _xray_apply_outbound_policy || return 1
         _validate_xray_config || return 1
     fi
     local rc=0
@@ -861,7 +869,143 @@ EOF
     local sensitive_file
     for sensitive_file in "$XRAY_DIR"/*.key; do [ -f "$sensitive_file" ] && chmod 600 "$sensitive_file"; done
     for sensitive_file in "$XRAY_DIR"/*.pem; do [ -f "$sensitive_file" ] && chmod 644 "$sensitive_file"; done
+    _xray_ensure_outbound_policy_file
+    _xray_apply_outbound_policy || return 1
     return 0
+}
+
+# Xray 26 起，freedom 默认会拉黑来自代理入站的 RFC1918/回环/链路本地等目标。
+# 这是安全默认，适合公网服务器，避免客户端探测本机内网。Docker / 实验室 /
+# 内网落地需要访问 docker0、宿主机私网时，必须由用户显式打开开关。
+# 开关持久化在 $XRAY_OUTBOUND_POLICY，默认 false；start/restart 都会按该文件重放，
+# 不会因为初始化或重启而静默丢失，也不会在未开启时放宽默认策略。
+_xray_private_allow_rule_json() {
+    jq -nc '{
+        action: "allow",
+        network: "tcp,udp",
+        ip: [
+            "127.0.0.0/8",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "169.254.0.0/16",
+            "100.64.0.0/10",
+            "::1/128",
+            "fc00::/7",
+            "fe80::/10"
+        ]
+    }'
+}
+
+_xray_ensure_outbound_policy_file() {
+    mkdir -p "$XRAY_DIR" || return 1
+    if [ ! -f "$XRAY_OUTBOUND_POLICY" ]; then
+        printf '%s\n' '{"allow_private_targets":false}' > "$XRAY_OUTBOUND_POLICY" || return 1
+        chmod 600 "$XRAY_OUTBOUND_POLICY"
+    fi
+}
+
+_xray_allow_private_targets_enabled() {
+    _xray_ensure_outbound_policy_file || return 1
+    jq -e '.allow_private_targets == true' "$XRAY_OUTBOUND_POLICY" >/dev/null 2>&1
+}
+
+_xray_apply_outbound_policy() {
+    [ -f "$XRAY_CONFIG" ] || return 0
+    _xray_ensure_outbound_policy_file || return 1
+    local allow="false" rule
+    _xray_allow_private_targets_enabled && allow="true"
+    rule=$(_xray_private_allow_rule_json) || return 1
+    if jq -e --argjson allow "$allow" --argjson rule "$rule" '
+        def is_ours: (.action == "allow") and (.network == "tcp,udp") and (.ip == $rule.ip);
+        def ok($item):
+          ($item.settings.finalRules // []) as $rules
+          | if $allow then
+              ($rules | length > 0) and ($rules[0] | is_ours)
+            else
+              all($rules[]; is_ours | not)
+            end;
+        ([.outbounds[]? | select(.protocol == "freedom")] | length == 0)
+        or all(.outbounds[]? | select(.protocol == "freedom"); ok(.))
+    ' "$XRAY_CONFIG" >/dev/null 2>&1; then
+        return 0
+    fi
+    _xray_atomic_modify_json "$XRAY_CONFIG" '
+        def is_ours: (.action == "allow") and (.network == "tcp,udp") and (.ip == $rule.ip);
+        .outbounds |= map(
+          if .protocol == "freedom" then
+            if $allow then
+              .settings = ((.settings // {}) |
+                .finalRules = [$rule] + ((.finalRules // []) | map(select(is_ours | not))))
+            else
+              .settings = ((.settings // {}) |
+                .finalRules = ((.finalRules // []) | map(select(is_ours | not)))
+                | if ((.finalRules // []) | length) == 0 then del(.finalRules) else . end)
+              | if .settings == {} then del(.settings) else . end
+            end
+          else . end
+        )
+    ' --argjson allow "$allow" --argjson rule "$rule" || return 1
+}
+
+# 供菜单和自动化测试调用：on/true/1 开启，off/false/0 关闭。默认关闭。
+_xray_set_allow_private_targets() {
+    local want="${1:-}" running=0
+    case "$want" in
+        on|ON|true|TRUE|yes|YES|1) want="true" ;;
+        off|OFF|false|FALSE|no|NO|0) want="false" ;;
+        *) _error "用法: _xray_set_allow_private_targets on|off"; return 1 ;;
+    esac
+    _xray_ensure_outbound_policy_file || return 1
+    local tmp
+    tmp=$(mktemp "${XRAY_OUTBOUND_POLICY}.tmp.XXXXXX") || return 1
+    if ! jq -n --argjson allow "$want" '{allow_private_targets:$allow}' > "$tmp" \
+        || ! chmod 600 "$tmp" || ! mv -f -- "$tmp" "$XRAY_OUTBOUND_POLICY"; then
+        rm -f -- "$tmp"
+        _error "写入出站策略失败。"
+        return 1
+    fi
+    _xray_apply_outbound_policy || return 1
+    if [ "$want" = "true" ]; then
+        _warn "已允许私网目标出站。代理客户端将能访问本机回环、RFC1918、链路本地和 CGNAT 地址。仅建议在 Docker、实验室或内网落地场景开启；公网服务器请保持关闭。"
+    else
+        _success "已恢复 Xray 默认策略：禁止将代理流量发往私网目标。"
+    fi
+    if [ "${XRAY_SKIP_POLICY_RESTART:-0}" != "1" ]; then
+        if [ "${INIT_SYSTEM:-}" = "systemd" ] && systemctl is-active xray >/dev/null 2>&1; then
+            running=1
+        elif [ "${INIT_SYSTEM:-}" = "openrc" ] && rc-service xray status >/dev/null 2>&1; then
+            running=1
+        elif [ "${INIT_SYSTEM:-}" = "direct" ] && _direct_xray_pid status "$XRAY_PID_FILE" "$XRAY_BIN" "$XRAY_CONFIG" >/dev/null; then
+            running=1
+        fi
+        if [ "$running" -eq 1 ]; then
+            _manage_xray_service restart || return 1
+        fi
+    fi
+}
+
+_xray_configure_private_outbound() {
+    local current="禁止（推荐，保持 Xray 安全默认）" choice
+    if _xray_allow_private_targets_enabled; then
+        current="允许（Docker/实验室/内网落地）"
+    fi
+    echo ""
+    echo "  Xray 26 默认会拦截发往私网地址（RFC1918、回环、链路本地等）的代理出站，"
+    echo "  防止客户端探测或访问本机内网。这是安全默认，公网服务器请保持关闭。"
+    echo "  若 Reality / XHTTP 等需要转发到 docker0（如 172.17.0.1）或局域网源站，"
+    echo "  请在此显式开启。开启后写入 ${XRAY_OUTBOUND_POLICY}，启动和重启都会按此重放。"
+    echo -e "  当前状态: ${YELLOW}${current}${NC}"
+    echo "    [1] 允许私网目标出站（仅 Docker/实验室/内网）"
+    echo "    [2] 禁止私网目标出站（默认）"
+    echo "    [0] 返回"
+    IFS= read -r -p "请选择 [0-2]: " choice || true
+    case "$choice" in
+        1) _xray_set_allow_private_targets on ;;
+        2) _xray_set_allow_private_targets off ;;
+        0|"") return 0 ;;
+        *) _error "无效输入" ;;
+    esac
 }
 
 _check_and_fix_xray_listen() {
@@ -1030,7 +1174,13 @@ _build_reality_stream() {
 _input_port() {
     local port=""
     while true; do
-        read -p "请输入监听端口: " port
+        # 最后一行没有换行时 read 仍能赋值，但返回 1；不能因此丢掉已读到的端口。
+        if ! IFS= read -r -p "请输入监听端口: " port; then
+            if [ -z "$port" ]; then
+                _error "未输入端口。"
+                return 1
+            fi
+        fi
         [[ -z "$port" ]] && _error "端口不能为空" && continue
         if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
             _error "无效端口号！"
@@ -1052,6 +1202,7 @@ _save_xray_meta() {
     tmp=$(mktemp "${XRAY_METADATA}.tmp.XXXXXX") || return 1
     if ! jq --arg t "$tag" --arg n "$name" --arg l "$link" \
         '. + {($t): {name: $n, share_link: $l}}' "$XRAY_METADATA" > "$tmp" 2>/dev/null; then
+        _error "写入 Xray 元数据失败。"
         rm -f -- "$tmp"
         return 1
     fi
@@ -1132,7 +1283,7 @@ _add_vless_reality_vision() {
     _xray_add_node_to_yaml "$proxy_json" || return 1
     
     # 分享链接
-    local link="vless://${uuid}@${link_ip}:${port}?security=reality&encryption=none&pbk=$(_url_encode "$REALITY_PUBLIC_KEY")&fp=chrome&type=tcp&flow=${flow}&sni=${sni}&sid=${REALITY_SHORT_ID}#$(_url_encode "$name")"
+    local link="vless://${uuid}@${link_ip}:${port}?security=reality&encryption=none&pbk=$(_url_encode "$REALITY_PUBLIC_KEY")&fp=chrome&type=tcp&flow=${flow}&sni=${sni}&sid=${REALITY_SHORT_ID}&support-x25519mlkem768=true#$(_url_encode "$name")"
     
     _save_xray_meta "$tag" "$name" "$link" "publicKey=$REALITY_PUBLIC_KEY" "shortId=$REALITY_SHORT_ID" || return 1
     
@@ -1141,15 +1292,17 @@ _add_vless_reality_vision() {
 }
 
 _add_vless_tcp() {
-    [ -n "$server_ip" ] || server_ip=$(_get_public_ip)
+    [ -n "$server_ip" ] || server_ip=$(_get_public_ip </dev/null)
     local node_ip="$server_ip" custom_ip port default_name custom_name name uuid tag inbound proxy_json link_ip link
     _warn "纯 VLESS + TCP 不加密；v2rayN 使用新版 Xray 核心时会拒绝公网地址，请选 sing-box 核心或改用加密协议。"
-    read -r -p "请输入服务器IP (默认: ${server_ip}): " custom_ip || return 1
+    # 服务器地址和节点名称均可回车用默认值；管道输入末尾若被命令替换吃掉换行，
+    # read 会以退出码 1 结束但仍可能已读到空值。不能把这种 EOF 当成事务失败。
+    IFS= read -r -p "请输入服务器IP (默认: ${server_ip}): " custom_ip || true
     node_ip=${custom_ip:-$server_ip}
     [[ -n "$node_ip" && "$node_ip" != *[[:space:]/?#@]* ]] || { _error "服务器地址无效"; return 1; }
     port=$(_input_port) || return 1
     default_name="X-VLESS-TCP-${port}"
-    read -r -p "请输入节点名称 (默认: ${default_name}): " custom_name || return 1
+    IFS= read -r -p "请输入节点名称 (默认: ${default_name}): " custom_name || true
     name=${custom_name:-$default_name}
     uuid=$($XRAY_BIN uuid) || return 1
     tag="xray-vless-tcp-${port}"
@@ -1214,7 +1367,7 @@ _add_vless_grpc_reality() {
           network:"grpc", "grpc-opts":{"grpc-service-name":$svc}}')
     _xray_add_node_to_yaml "$proxy_json" || return 1
     
-    local link="vless://${uuid}@${link_ip}:${port}?security=reality&encryption=none&pbk=$(_url_encode "$REALITY_PUBLIC_KEY")&fp=chrome&type=grpc&serviceName=${service_name}&authority=${sni}&sni=${sni}&sid=${REALITY_SHORT_ID}#$(_url_encode "$name")"
+    local link="vless://${uuid}@${link_ip}:${port}?security=reality&encryption=none&pbk=$(_url_encode "$REALITY_PUBLIC_KEY")&fp=chrome&type=grpc&serviceName=${service_name}&authority=${sni}&sni=${sni}&sid=${REALITY_SHORT_ID}&support-x25519mlkem768=true#$(_url_encode "$name")"
     
     _save_xray_meta "$tag" "$name" "$link" "publicKey=$REALITY_PUBLIC_KEY" "shortId=$REALITY_SHORT_ID" || return 1
     
@@ -1244,6 +1397,8 @@ _add_vless_xhttp_reality() {
         _error "XHTTP 路径须以 / 开头，且不能包含空白、? 或 #。"
         return 1
     fi
+    # Xray XHTTP 会把路径规范成带尾斜杠；服务端与分享/Clash 必须一致，否则客户端 404。
+    [[ "$path" == */ ]] || path="${path}/"
 
     local default_name="X-VLESS-XHTTP-Reality-${port}" custom_name
     read -p "请输入节点名称 (默认: ${default_name}): " custom_name
@@ -1275,7 +1430,7 @@ _add_vless_xhttp_reality() {
           "xhttp-opts":{"path":$pa, "mode":"stream-one"}}') || return 1
     _xray_add_node_to_yaml "$proxy_json" || return 1
 
-    local link="vless://${uuid}@${link_ip}:${port}?security=reality&encryption=none&pbk=$(_url_encode "$REALITY_PUBLIC_KEY")&fp=chrome&type=xhttp&mode=auto&path=$(_url_encode "$path")&sni=$(_url_encode "$sni")&sid=${REALITY_SHORT_ID}&support-x25519mlkem768=true#$(_url_encode "$name")"
+    local link="vless://${uuid}@${link_ip}:${port}?security=reality&encryption=none&pbk=$(_url_encode "$REALITY_PUBLIC_KEY")&fp=chrome&type=xhttp&mode=stream-one&path=$(_url_encode "$path")&sni=$(_url_encode "$sni")&sid=${REALITY_SHORT_ID}&support-x25519mlkem768=true#$(_url_encode "$name")"
     _save_xray_meta "$tag" "$name" "$link" "publicKey=$REALITY_PUBLIC_KEY" "shortId=$REALITY_SHORT_ID" || return 1
 
     _info "已写入 Mihomo YAML：H2 / stream-one / X25519MLKEM768；分享链接已附加兼容的扩展参数。"
@@ -1302,7 +1457,12 @@ _add_trojan_xhttp_reality() {
     local path="/$(openssl rand -hex 6)"
     read -p "请输入 XHTTP 路径 (默认: ${path}): " custom_path
     path=${custom_path:-$path}
-    
+    if [[ "$path" != /* || "$path" == *[[:space:]?#]* ]]; then
+        _error "XHTTP 路径须以 / 开头，且不能包含空白、? 或 #。"
+        return 1
+    fi
+    [[ "$path" == */ ]] || path="${path}/"
+
     local default_name="X-Trojan-XHTTP-${port}"
     read -p "请输入节点名称 (默认: ${default_name}): " custom_name
     local name=${custom_name:-$default_name}
@@ -1326,7 +1486,7 @@ _add_trojan_xhttp_reality() {
     # Clash YAML - mihomo 不支持 xhttp 传输层，跳过写入
     _warn "mihomo/Clash 不支持 XHTTP 传输层，此节点仅支持 V2rayN/Xray 客户端"
     
-    local link="trojan://${password}@${link_ip}:${port}?security=reality&type=xhttp&path=$(_url_encode "$path")&sni=${sni}&pbk=$(_url_encode "$REALITY_PUBLIC_KEY")&fp=chrome&sid=${REALITY_SHORT_ID}#$(_url_encode "$name")"
+    local link="trojan://${password}@${link_ip}:${port}?security=reality&type=xhttp&path=$(_url_encode "$path")&sni=${sni}&pbk=$(_url_encode "$REALITY_PUBLIC_KEY")&fp=chrome&sid=${REALITY_SHORT_ID}&support-x25519mlkem768=true#$(_url_encode "$name")"
     
     _save_xray_meta "$tag" "$name" "$link" "publicKey=$REALITY_PUBLIC_KEY" "shortId=$REALITY_SHORT_ID" || return 1
     
@@ -1382,7 +1542,7 @@ _add_trojan_grpc_reality() {
           network:"grpc", "grpc-opts":{"grpc-service-name":$svc}}')
     _xray_add_node_to_yaml "$proxy_json" || return 1
     
-    local link="trojan://${password}@${link_ip}:${port}?security=reality&type=grpc&serviceName=${service_name}&authority=${sni}&sni=${sni}&pbk=$(_url_encode "$REALITY_PUBLIC_KEY")&fp=chrome&sid=${REALITY_SHORT_ID}#$(_url_encode "$name")"
+    local link="trojan://${password}@${link_ip}:${port}?security=reality&type=grpc&serviceName=${service_name}&authority=${sni}&sni=${sni}&pbk=$(_url_encode "$REALITY_PUBLIC_KEY")&fp=chrome&sid=${REALITY_SHORT_ID}&support-x25519mlkem768=true#$(_url_encode "$name")"
     
     _save_xray_meta "$tag" "$name" "$link" "publicKey=$REALITY_PUBLIC_KEY" "shortId=$REALITY_SHORT_ID" || return 1
     
@@ -2097,6 +2257,12 @@ _xray_menu() {
         echo -e "    ${YELLOW}[8]${NC} 删除节点"
         echo -e "    ${YELLOW}[9]${NC} 修改端口"
         echo ""
+        echo -e "  ${CYAN}【出站策略】${NC}"
+        local private_policy="${GREEN}禁止（默认）${NC}"
+        _xray_allow_private_targets_enabled && private_policy="${YELLOW}允许私网目标${NC}"
+        echo -e "    私网出站: ${private_policy}"
+        echo -e "    ${YELLOW}[10]${NC} 配置私网目标出站（Docker/内网）"
+        echo ""
         echo -e "    ${RED}[99]${NC} 卸载 Xray"
         echo -e "    ${RED}[0]${NC}  返回主菜单"
         echo "  =============================="
@@ -2111,6 +2277,7 @@ _xray_menu() {
             7) _view_xray_nodes; read -p "按回车键继续..." ;;
             8) _with_singboxlite_lock _delete_xray_node; read -p "按回车键继续..." ;;
             9) _with_singboxlite_lock _modify_xray_port; read -p "按回车键继续..." ;;
+            10) _with_singboxlite_lock _xray_configure_private_outbound; read -p "按回车键继续..." ;;
             99) _with_singboxlite_lock _uninstall_xray; read -p "按回车键继续..." ;;
             0) return ;;
             *) _error "无效输入"; read -p "按回车键继续..." ;;

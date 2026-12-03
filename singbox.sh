@@ -6,14 +6,23 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:
 umask 077
 
 # 基础路径定义
-export SCRIPT_VERSION="30"
+export SCRIPT_VERSION="36"
 export DEFAULT_SNI="www.analog.com"
 export WS_EARLY_DATA_SIZE="2560"
 export WS_EARLY_DATA_HEADER="Sec-WebSocket-Protocol"
 SELF_SCRIPT_PATH="$(readlink -f "$0")"
 SCRIPT_DIR="$(dirname "$SELF_SCRIPT_PATH")"
 SINGBOX_DIR="/usr/local/etc/sing-box"
-SINGBOX_FIXED_VERSION="1.14.4"
+# 官方锁定目标：SagerNet/sing-box 当前最新稳定版。不要与 Biao-Box 产品号混用。
+SINGBOX_FIXED_VERSION="1.14.7"
+# Biao-Box 产品版本从 1.0.0 起算，不能与官方 sing-box 版本号直接比较。
+# [15]→[3] 始终从自维护仓库拉取最新稳定版，不锁定某一产品号。
+# BIAO_BOX_VERSION 只是脚本编写时已知的发布，不是安装目标，也不写入官方锁。
+BIAO_BOX_VERSION="1.0.1"
+# 功能门槛（例如 Snell v6 需要 1.14.0+）使用其所基于的上游版本。
+BIAO_BOX_UPSTREAM_VERSION="1.14.7"
+BIAO_BOX_REPO="0xdabiaoge/sblite-core"
+OFFICIAL_SINGBOX_REPO="SagerNet/sing-box"
 SINGBOX_CORE_LOCK_FILE="${SINGBOX_DIR}/core-version.lock"
 GITHUB_RAW_BASE="https://raw.githubusercontent.com/0xdabiaoge/singbox-lite/main"
 SCRIPT_UPDATE_URL="${GITHUB_RAW_BASE}/singbox.sh"
@@ -34,6 +43,14 @@ _success() { echo -e "${GREEN}[成功] $1${NC}" >&2; }
 _warn() { echo -e "${YELLOW}[注意] $1${NC}" >&2; }
 _warning() { _warn "$1"; } # 别名兼容
 _error() { echo -e "${RED}[错误] $1${NC}" >&2; }
+
+# 暂停等待确认时必须读完整行（含换行）。
+# 若使用 read -n 1，用户随后按下的回车会留在缓冲区，
+# 下一个 read（例如 Argo 节点名称）会读到空行并落入默认值。
+_read_continue_key() {
+    local prompt="${1:-按回车继续...}"
+    read -r -p "$prompt"
+}
 
 # 容器名称只用于调整可选依赖；端口转发能力由 advanced_relay.sh 实测。
 # 精简 Podman 容器跳过部分非必要安装，避免低内存环境解包时触发 OOM。
@@ -602,6 +619,11 @@ _manage_service() {
     fi
 
     [ -z "$INIT_SYSTEM" ] && _detect_init_system
+    # 全新 systemd/OpenRC 主机若从未生成服务文件，start/restart 会 Unit not found，
+    # 进而导致节点创建事务回滚。缺失时在启动前补齐，已有文件不重写。
+    if [[ "$action" == "restart" || "$action" == "start" ]]; then
+        _ensure_service_files || return 1
+    fi
     [ "$action" == "status" ] || _info "正在使用 ${INIT_SYSTEM} 执行: $action..."
     case "$INIT_SYSTEM" in
         systemd)
@@ -1363,6 +1385,10 @@ _install_yq() {
 export SINGBOX_DIR="/usr/local/etc/sing-box"
 export SINGBOX_BIN="/usr/local/bin/sing-box"
 export SINGBOX_FIXED_VERSION
+export BIAO_BOX_VERSION
+export BIAO_BOX_UPSTREAM_VERSION
+export BIAO_BOX_REPO
+export OFFICIAL_SINGBOX_REPO
 export SINGBOX_CORE_LOCK_FILE="${SINGBOX_DIR}/core-version.lock"
 export YQ_BINARY="/usr/local/bin/yq"
 export CONFIG_FILE="${SINGBOX_DIR}/config.json"
@@ -1544,8 +1570,20 @@ _ensure_nftables() {
     return 0
 }
 
+_singbox_official_lock_version() {
+    local ver=""
+    [ -s "$SINGBOX_CORE_LOCK_FILE" ] || return 1
+    ver=$(tr -d ' \t\r\n' < "$SINGBOX_CORE_LOCK_FILE")
+    # 旧脚本曾把 Biao-Box 产品号写入此锁；那不是官方锁定，不能挡住官方升级。
+    case "$ver" in
+        1.0.0|*-biaobox.*|*-sblite.*) return 1 ;;
+    esac
+    [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    printf '%s\n' "$ver"
+}
+
 _singbox_core_is_locked() {
-    [ -s "$SINGBOX_CORE_LOCK_FILE" ]
+    _singbox_official_lock_version >/dev/null
 }
 
 _write_singbox_core_lock() {
@@ -1560,24 +1598,27 @@ _write_singbox_core_lock() {
     fi
 }
 
-_install_sing_box() {
+# 官方 sing-box：latest 跟随 SagerNet 最新稳定版；否则按官方锁定 tag 安装。
+_install_official_sing_box() {
     local requested_version="${1:-latest}"
     local api_url requested_label
+    # 必须在下载和替换二进制之前拦截，避免留下官方核心跑不动的配置。
+    _refuse_official_core_if_xhttp_present || return 1
     case "$requested_version" in
         latest)
-            api_url="https://api.github.com/repos/SagerNet/sing-box/releases/latest"
-            requested_label="最新稳定版"
+            api_url="https://api.github.com/repos/${OFFICIAL_SINGBOX_REPO}/releases/latest"
+            requested_label="官方最新稳定版"
             ;;
         "$SINGBOX_FIXED_VERSION")
-            api_url="https://api.github.com/repos/SagerNet/sing-box/releases/tags/v${SINGBOX_FIXED_VERSION}"
-            requested_label="固定版 v${SINGBOX_FIXED_VERSION}"
+            api_url="https://api.github.com/repos/${OFFICIAL_SINGBOX_REPO}/releases/tags/v${SINGBOX_FIXED_VERSION}"
+            requested_label="官方锁定版 v${SINGBOX_FIXED_VERSION}"
             ;;
         *)
-            _error "不允许安装未授权的 sing-box 版本: ${requested_version}"
+            _error "不允许安装未授权的官方 sing-box 版本: ${requested_version}"
             return 1
             ;;
     esac
-    _info "正在安装 ${requested_label} sing-box..."
+    _info "正在安装 ${requested_label}（来自 ${OFFICIAL_SINGBOX_REPO}）..."
     local arch=$(uname -m)
     local arch_tag
     case $arch in
@@ -1586,14 +1627,13 @@ _install_sing_box() {
         armv7l) arch_tag='armv7' ;;
         *) _error "不支持的架构：$arch"; return 1 ;;
     esac
-    
-    # 检测 C 库类型：Alpine 等系统使用 musl，需要下载对应版本
+
     local libc_suffix=""
     if ldd --version 2>&1 | grep -qi musl || [ -f /etc/alpine-release ]; then
         _info "检测到 musl libc (Alpine 等系统)，将下载 musl 版本..."
         libc_suffix="-musl"
     fi
-    
+
     local search_pattern="linux-${arch_tag}${libc_suffix}.tar.gz"
     local asset_info release_tag release_draft release_prerelease
     local asset_count asset_name download_url asset_digest release_version expected_asset_name
@@ -1617,7 +1657,7 @@ _install_sing_box() {
     fi
     release_version="${release_tag#v}"
     if [ "$requested_version" != "latest" ] && [ "$release_version" != "$requested_version" ]; then
-        _error "固定版响应不匹配：请求 v${requested_version}，实际为 ${release_tag}。"
+        _error "官方锁定版响应不匹配：请求 v${requested_version}，实际为 ${release_tag}。"
         return 1
     fi
     if [ "$asset_count" != "1" ]; then
@@ -1626,14 +1666,371 @@ _install_sing_box() {
     fi
     expected_asset_name="sing-box-${release_version}-linux-${arch_tag}${libc_suffix}.tar.gz"
     if [ "$asset_name" != "$expected_asset_name" ] || [ -z "$download_url" ] \
-        || [[ "$download_url" != "https://github.com/SagerNet/sing-box/releases/download/${release_tag}/${expected_asset_name}" ]]; then
-        _error "无法获取可信的 sing-box 下载链接 (搜索: ${search_pattern})。"
+        || [[ "$download_url" != "https://github.com/${OFFICIAL_SINGBOX_REPO}/releases/download/${release_tag}/${expected_asset_name}" ]]; then
+        _error "无法获取可信的官方 sing-box 下载链接 (搜索: ${search_pattern})。"
         return 1
     fi
     if [[ ! "$asset_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
         _error "sing-box 官方资产缺少有效的 API SHA-256 摘要，已拒绝替换核心。"
         return 1
     fi
+
+    local temp_dir extracted_bin expected actual staged_bin digest_file extracted_version
+    mkdir -p /var/tmp || { _error "创建安装临时目录失败。"; return 1; }
+    local stale_dir stale_pid
+    for stale_dir in /var/tmp/.singbox-install.*; do
+        [ -d "$stale_dir" ] || continue
+        stale_pid=""
+        [ -s "${stale_dir}/.active" ] && stale_pid=$(cat "${stale_dir}/.active" 2>/dev/null)
+        if [ -n "$stale_pid" ] && kill -0 "$stale_pid" 2>/dev/null; then
+            continue
+        fi
+        rm -rf -- "$stale_dir"
+    done
+    temp_dir=$(mktemp -d /var/tmp/.singbox-install.XXXXXX) || { _error "创建临时目录失败。"; return 1; }
+    printf '%s\n' "$$" > "${temp_dir}/.active"
+    digest_file="${temp_dir}/.archive.sha256"
+
+    _info "正在下载并校验官方 sing-box 安装包..."
+    if command -v sha256sum &>/dev/null; then
+        wget -qO- "$download_url" | tee >(sha256sum > "$digest_file") | tar -xzf - -C "$temp_dir"
+    else
+        wget -qO- "$download_url" | tee >(openssl dgst -sha256 > "$digest_file") | tar -xzf - -C "$temp_dir"
+    fi
+    local -a stream_status=("${PIPESTATUS[@]}")
+    if [ "${stream_status[0]:-1}" -ne 0 ] || [ "${stream_status[2]:-1}" -ne 0 ]; then
+        _error "官方 sing-box 安装包下载失败。"
+        rm -rf "$temp_dir"
+        return 1
+    fi
+    local digest_wait=0
+    while [ ! -s "$digest_file" ] && [ "$digest_wait" -lt 50 ]; do
+        sleep 0.1
+        digest_wait=$((digest_wait + 1))
+    done
+    expected="${asset_digest#sha256:}"
+    if command -v sha256sum &>/dev/null; then
+        actual=$(awk '{print $1}' "$digest_file" 2>/dev/null)
+    else
+        actual=$(awk '{print $NF}' "$digest_file" 2>/dev/null)
+    fi
+    if [ -z "$expected" ] || [ -z "$actual" ] || [ "${expected,,}" != "${actual,,}" ]; then
+        _error "官方 sing-box 安装包 SHA-256 校验失败，已拒绝替换核心。"
+        rm -rf "$temp_dir"
+        return 1
+    fi
+
+    extracted_bin=$(find "$temp_dir" -name sing-box -type f 2>/dev/null | head -n 1)
+    if [ -z "$extracted_bin" ]; then
+        _error "解压后未找到 sing-box 二进制文件。"
+        rm -rf "$temp_dir"
+        return 1
+    fi
+    chmod 755 "$extracted_bin" || { rm -rf "$temp_dir"; return 1; }
+    if ! "$extracted_bin" version >/dev/null 2>&1; then
+        _error "下载的官方 sing-box 核心无法执行，已拒绝安装。"
+        rm -rf "$temp_dir"
+        return 1
+    fi
+    local ver_line
+    ver_line=$("$extracted_bin" version 2>/dev/null | head -n 1)
+    if printf '%s' "$ver_line" | grep -Eqi 'Biao-Box|biao-box|sblite-core'; then
+        _error "下载的核心带有 Biao-Box 产品名，已拒绝当作官方 sing-box 安装。"
+        rm -rf "$temp_dir"
+        return 1
+    fi
+    extracted_version=$(printf '%s' "$ver_line" | sed -n 's/^sing-box version \([^[:space:]]*\).*/\1/p' | head -n 1)
+    if [ "$extracted_version" != "$release_version" ]; then
+        _error "下载核心版本与官方发布不匹配：期望 v${release_version}，实际 v${extracted_version:-未知}。"
+        rm -rf "$temp_dir"
+        return 1
+    fi
+
+    if [ -s "$CONFIG_FILE" ]; then
+        local validation_relay="$RELAY_CONFIG_FILE"
+        if [ ! -s "$validation_relay" ]; then
+            validation_relay="${temp_dir}/relay.json"
+            printf '%s\n' '{"inbounds":[],"outbounds":[],"route":{"rules":[]}}' > "$validation_relay"
+        fi
+        local validation_result
+        if ! validation_result=$(_check_combined_config_files "$extracted_bin" "$CONFIG_FILE" "$validation_relay" 2>&1); then
+            _error "新核心无法加载当前 config.json + relay.json，已取消更新："
+            echo "$validation_result"
+            rm -rf "$temp_dir"
+            return 1
+        fi
+    fi
+
+    mkdir -p "$(dirname "$SINGBOX_BIN")" || { rm -rf "$temp_dir"; return 1; }
+    staged_bin=$(mktemp "$(dirname "$SINGBOX_BIN")/.sing-box.new.XXXXXX") || { rm -rf "$temp_dir"; return 1; }
+    rm -f -- "$staged_bin"
+    if ! mv -f -- "$extracted_bin" "$staged_bin"; then
+        if ! cp -- "$extracted_bin" "$staged_bin"; then
+            rm -f -- "$staged_bin"; rm -rf -- "$temp_dir"; return 1
+        fi
+    fi
+    chmod 755 "$staged_bin" || { rm -f -- "$staged_bin"; rm -rf -- "$temp_dir"; return 1; }
+
+    SINGBOX_UPDATE_BACKUP=""
+    SINGBOX_UPDATE_HAD_OLD="false"
+    if [ -f "$SINGBOX_BIN" ]; then
+        SINGBOX_UPDATE_HAD_OLD="true"
+        SINGBOX_UPDATE_BACKUP="$(dirname "$SINGBOX_BIN")/.sing-box.rollback.$$"
+        cp -p "$SINGBOX_BIN" "$SINGBOX_UPDATE_BACKUP" || {
+            rm -f "$staged_bin"; rm -rf "$temp_dir"; return 1;
+        }
+    fi
+    if ! mv -f "$staged_bin" "$SINGBOX_BIN"; then
+        rm -f "$staged_bin" "$SINGBOX_UPDATE_BACKUP"
+        rm -rf "$temp_dir"
+        return 1
+    fi
+
+    rm -rf "$temp_dir"
+    _release_install_cache
+    SINGBOX_STAGED_VERSION="$release_version"
+    # 官方核心不应再保留指向自身的 biao-box 名称，以免与自维护版混淆。
+    if [ -L /usr/local/bin/biao-box ]; then
+        rm -f /usr/local/bin/biao-box
+    fi
+    _success "官方 sing-box v${release_version} 已安全暂存: ${SINGBOX_BIN}"
+}
+
+# 统一入口：latest / official-locked 走 SagerNet；biaobox 走自维护仓库。
+_install_sing_box() {
+    local requested_version="${1:-latest}"
+    case "$requested_version" in
+        latest|official-latest)
+            _install_official_sing_box latest
+            ;;
+        official-locked|"$SINGBOX_FIXED_VERSION")
+            _install_official_sing_box "$SINGBOX_FIXED_VERSION"
+            ;;
+        biaobox)
+            _install_biaobox_core
+            ;;
+        *)
+            _error "不允许安装未授权的核心目标: ${requested_version}"
+            return 1
+            ;;
+    esac
+}
+
+_biaobox_semver_gt() {
+    local a1 a2 a3 b1 b2 b3
+    IFS=. read -r a1 a2 a3 _ <<EOF
+${1}.0.0.0
+EOF
+    IFS=. read -r b1 b2 b3 _ <<EOF
+${2}.0.0.0
+EOF
+    a1=${a1:-0}; a2=${a2:-0}; a3=${a3:-0}
+    b1=${b1:-0}; b2=${b2:-0}; b3=${b3:-0}
+    [ "$a1" -gt "$b1" ] && return 0
+    [ "$a1" -lt "$b1" ] && return 1
+    [ "$a2" -gt "$b2" ] && return 0
+    [ "$a2" -lt "$b2" ] && return 1
+    [ "$a3" -gt "$b3" ] && return 0
+    return 1
+}
+
+# 从同标签的 sha256sums.txt 读取指定资产的 SHA-256。成功时打印 sha256:<hex>。
+_biaobox_digest_from_sums() {
+    local release_tag="$1" asset_name="$2" sums_url sums line hash name
+    sums_url="https://github.com/${BIAO_BOX_REPO}/releases/download/${release_tag}/sha256sums.txt"
+    sums=$(curl -fsSL --retry 3 --connect-timeout 10 "$sums_url") || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        [ -n "$line" ] || continue
+        hash=$(printf '%s' "$line" | awk '{print $1}')
+        name=$(printf '%s' "$line" | awk '{print $2}')
+        name="${name#\*}"
+        name="${name##*/}"
+        if [ "$name" = "$asset_name" ] && [[ "$hash" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            printf 'sha256:%s\n' "${hash,,}"
+            return 0
+        fi
+    done <<< "$sums"
+    return 1
+}
+
+# 从一次 GitHub Release JSON 中取出匹配的 linux 资产。成功时打印：
+# tag<TAB>draft<TAB>prerelease<TAB>count<TAB>name<TAB>url<TAB>digest
+_biaobox_extract_release_asset() {
+    local json="$1" pattern="$2"
+    printf '%s' "$json" | jq -r --arg pattern "$pattern" '
+        (. // {}) as $rel
+        | [.assets[]? | select(.name == $pattern)] as $matches
+        | [($rel.tag_name // ""),
+           (if ($rel.draft | type) == "boolean" then $rel.draft else true end),
+           (if ($rel.prerelease | type) == "boolean" then $rel.prerelease else true end),
+           ($matches | length), ($matches[0].name // ""),
+           ($matches[0].browser_download_url // ""), ($matches[0].digest // "")]
+        | @tsv
+    '
+}
+
+# 校验并规范化一次发布记录。成功时打印：tag<TAB>version<TAB>url<TAB>digest
+_biaobox_accept_release_fields() {
+    local release_tag="$1" release_draft="$2" release_prerelease="$3"
+    local asset_count="$4" asset_name="$5" download_url="$6" asset_digest="$7"
+    local arch_tag="$8"
+    local expected_asset_name="biao-box-linux-${arch_tag}.tar.gz"
+    local release_version digest
+    if [[ ! "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+        || [ "$release_draft" != "false" ] || [ "$release_prerelease" != "false" ]; then
+        return 1
+    fi
+    release_version="${release_tag#v}"
+    if [ "$asset_count" != "1" ]; then
+        return 1
+    fi
+    if [ "$asset_name" != "$expected_asset_name" ] || [ -z "$download_url" ] \
+        || [[ "$download_url" != "https://github.com/${BIAO_BOX_REPO}/releases/download/${release_tag}/${expected_asset_name}" ]]; then
+        return 1
+    fi
+    digest="$asset_digest"
+    if [[ ! "$digest" =~ ^sha256:[0-9a-fA-F]{64}$ ]]; then
+        digest=$(_biaobox_digest_from_sums "$release_tag" "$expected_asset_name") || return 1
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$release_tag" "$release_version" "$download_url" "sha256:${digest#sha256:}"
+}
+
+_biaobox_try_release_json() {
+    local json="$1" arch_tag="$2"
+    local asset_info release_tag release_draft release_prerelease asset_count asset_name download_url asset_digest
+    [ -n "$json" ] || return 1
+    if printf '%s' "$json" | jq -e 'type == "object" and has("tag_name")' >/dev/null 2>&1; then
+        :
+    else
+        return 1
+    fi
+    asset_info=$(_biaobox_extract_release_asset "$json" "biao-box-linux-${arch_tag}.tar.gz") || return 1
+    IFS=$'\t' read -r release_tag release_draft release_prerelease asset_count asset_name download_url asset_digest <<< "$asset_info"
+    _biaobox_accept_release_fields "$release_tag" "$release_draft" "$release_prerelease" \
+        "$asset_count" "$asset_name" "$download_url" "$asset_digest" "$arch_tag"
+}
+
+_biaobox_fetch_json() {
+    local url="$1"
+    curl -fsSL --retry 3 --connect-timeout 10 -H "Accept: application/vnd.github+json" "$url"
+}
+
+# 走文档约定的直链与 sha256sums.txt，用于 Releases 列表/详情 API 为空但仍有标签资产的情况。
+_biaobox_probe_documented_release() {
+    local release_tag="$1" arch_tag="$2"
+    local expected_asset_name="biao-box-linux-${arch_tag}.tar.gz"
+    local download_url="https://github.com/${BIAO_BOX_REPO}/releases/download/${release_tag}/${expected_asset_name}"
+    local code digest
+    [[ "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    code=$(curl -sS -L -o /dev/null -w '%{http_code}' --retry 3 --connect-timeout 10 -I "$download_url" || true)
+    [ "$code" = "200" ] || return 1
+    digest=$(_biaobox_digest_from_sums "$release_tag" "$expected_asset_name") || return 1
+    printf '%s\t%s\t%s\t%s\n' "$release_tag" "${release_tag#v}" "$download_url" "$digest"
+}
+
+# 从 /releases 列表中选出最高版本、且带 Biao-Box 资产的稳定发布。
+_biaobox_try_releases_list() {
+    local arch_tag="$1" json entry resolved tag ver best="" best_tag=""
+    json=$(_biaobox_fetch_json "https://api.github.com/repos/${BIAO_BOX_REPO}/releases?per_page=100") || return 1
+    if [ -z "$json" ] || [ "$json" = "[]" ]; then
+        return 1
+    fi
+    if ! printf '%s' "$json" | jq -e 'type == "array"' >/dev/null 2>&1; then
+        return 1
+    fi
+    while IFS= read -r entry; do
+        [ -n "$entry" ] || continue
+        if ! resolved=$(_biaobox_try_release_json "$entry" "$arch_tag"); then
+            continue
+        fi
+        IFS=$'\t' read -r tag ver _ _ <<< "$resolved"
+        if [ -z "$best_tag" ] || _biaobox_semver_gt "$ver" "${best_tag#v}"; then
+            best="$resolved"
+            best_tag="$tag"
+        fi
+    done < <(printf '%s' "$json" | jq -c '.[]')
+    [ -n "$best" ] || return 1
+    printf '%s\n' "$best"
+}
+
+_biaobox_try_release_endpoint() {
+    local url="$1" arch_tag="$2" json
+    json=$(_biaobox_fetch_json "$url") || return 1
+    _biaobox_try_release_json "$json" "$arch_tag"
+}
+
+# 列出远程 vX.Y.Z 稳定标签（不含 pre-release 后缀）。不把上游遗留标签直接当产品版，
+# 调用方必须再确认该标签具有 biao-box 资产。
+_biaobox_list_stable_tags() {
+    local json refs
+    json=$(_biaobox_fetch_json "https://api.github.com/repos/${BIAO_BOX_REPO}/git/matching-refs/tags/v") || json=""
+    if [ -z "$json" ] || [ "$json" = "[]" ] || ! printf '%s' "$json" | jq -e 'type == "array"' >/dev/null 2>&1; then
+        json=$(_biaobox_fetch_json "https://api.github.com/repos/${BIAO_BOX_REPO}/tags?per_page=100") || return 1
+    fi
+    refs=$(printf '%s' "$json" | jq -r '.[] | ((.ref // empty) | sub("^refs/tags/"; "")) // .name // empty') || return 1
+    printf '%s\n' "$refs" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed 's/^v//' \
+        | sort -t. -k1,1nr -k2,2nr -k3,3nr | sed 's/^/v/'
+}
+
+# 发现自维护仓库最新稳定版：优先 Releases 列表中的最高版本，其次 /releases/latest，
+# 若列表 API 仍返回空，则按标签从高到低尝试 /releases/tags/<tag> 和文档约定直链。
+# 成功时打印：tag<TAB>version<TAB>url<TAB>digest
+_resolve_latest_biaobox_release() {
+    local arch_tag="$1" resolved tag
+    if resolved=$(_biaobox_try_releases_list "$arch_tag"); then
+        printf '%s\n' "$resolved"
+        return 0
+    fi
+    if resolved=$(_biaobox_try_release_endpoint "https://api.github.com/repos/${BIAO_BOX_REPO}/releases/latest" "$arch_tag"); then
+        printf '%s\n' "$resolved"
+        return 0
+    fi
+    while IFS= read -r tag; do
+        [ -n "$tag" ] || continue
+        if resolved=$(_biaobox_try_release_endpoint "https://api.github.com/repos/${BIAO_BOX_REPO}/releases/tags/${tag}" "$arch_tag"); then
+            printf '%s\n' "$resolved"
+            return 0
+        fi
+        if resolved=$(_biaobox_probe_documented_release "$tag" "$arch_tag"); then
+            printf '%s\n' "$resolved"
+            return 0
+        fi
+    done < <(_biaobox_list_stable_tags)
+    return 1
+}
+
+_install_biaobox_core() {
+    local requested_label="自维护版 Biao-Box（最新稳定版）"
+    _info "正在安装 ${requested_label}（来自 ${BIAO_BOX_REPO}；官方 sing-box 不能运行 VLESS + XHTTP + Reality）..."
+    local arch=$(uname -m)
+    local arch_tag
+    case $arch in
+        x86_64|amd64) arch_tag='amd64' ;;
+        aarch64|arm64) arch_tag='arm64' ;;
+        *) _error "当前 Biao-Box 发布仅提供 linux-amd64 / linux-arm64。不支持的架构：$arch"; return 1 ;;
+    esac
+
+    # 发布资产为 CGO_ENABLED=0 构建，Alpine/musl 与 glibc 使用同一包。
+    if ldd --version 2>&1 | grep -qi musl || [ -f /etc/alpine-release ]; then
+        _info "检测到 musl libc，将使用 Biao-Box 的便携构建（无单独 musl 包）。"
+    fi
+
+    local search_pattern="biao-box-linux-${arch_tag}.tar.gz"
+    local resolved release_tag release_version download_url asset_digest expected_asset_name
+    expected_asset_name="$search_pattern"
+    if ! resolved=$(_resolve_latest_biaobox_release "$arch_tag"); then
+        _error "无法发现 ${BIAO_BOX_REPO} 的最新稳定版（已尝试 Releases 列表、latest、标签与文档直链）。"
+        return 1
+    fi
+    IFS=$'\t' read -r release_tag release_version download_url asset_digest <<< "$resolved"
+    if [[ ! "$release_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+        || [ "$release_version" != "${release_tag#v}" ] \
+        || [ "$download_url" != "https://github.com/${BIAO_BOX_REPO}/releases/download/${release_tag}/${expected_asset_name}" ] \
+        || [[ ! "$asset_digest" =~ ^sha256:[0-9a-fA-F]{64}$ ]]; then
+        _error "Biao-Box 最新稳定版元数据无效或不是 vX.Y.Z 稳定版，已拒绝安装。"
+        return 1
+    fi
+    _info "将安装 Biao-Box ${release_tag}（仓库最新稳定版，非锁定产品号）。"
 
     local temp_dir extracted_bin expected actual staged_bin digest_file extracted_version
     mkdir -p /var/tmp || { _error "创建安装临时目录失败。"; return 1; }
@@ -1653,7 +2050,7 @@ _install_sing_box() {
     printf '%s\n' "$$" > "${temp_dir}/.active"
     digest_file="${temp_dir}/.archive.sha256"
 
-    _info "正在下载并校验 sing-box 安装包..."
+    _info "正在下载并校验 Biao-Box 安装包..."
     if command -v sha256sum &>/dev/null; then
         wget -qO- "$download_url" | tee >(sha256sum > "$digest_file") | tar -xzf - -C "$temp_dir"
     else
@@ -1661,7 +2058,7 @@ _install_sing_box() {
     fi
     local -a stream_status=("${PIPESTATUS[@]}")
     if [ "${stream_status[0]:-1}" -ne 0 ] || [ "${stream_status[2]:-1}" -ne 0 ]; then
-        _error "sing-box 安装包下载失败。"
+        _error "Biao-Box 安装包下载失败。"
         rm -rf "$temp_dir"
         return 1
     fi
@@ -1677,26 +2074,34 @@ _install_sing_box() {
         actual=$(awk '{print $NF}' "$digest_file" 2>/dev/null)
     fi
     if [ -z "$expected" ] || [ -z "$actual" ] || [ "${expected,,}" != "${actual,,}" ]; then
-        _error "sing-box 安装包 SHA-256 校验失败，已拒绝替换核心。"
+        _error "Biao-Box 安装包 SHA-256 校验失败，已拒绝替换核心。"
         rm -rf "$temp_dir"
         return 1
     fi
 
-    extracted_bin=$(find "$temp_dir" -name sing-box -type f 2>/dev/null | head -n 1)
+    extracted_bin=$(find "$temp_dir" -name biao-box -type f 2>/dev/null | head -n 1)
     if [ -z "$extracted_bin" ]; then
-        _error "解压后未找到 sing-box 二进制文件。"
+        extracted_bin=$(find "$temp_dir" -name sing-box -type f 2>/dev/null | head -n 1)
+    fi
+    if [ -z "$extracted_bin" ]; then
+        _error "解压后未找到 Biao-Box 二进制文件。"
         rm -rf "$temp_dir"
         return 1
     fi
     chmod 755 "$extracted_bin" || { rm -rf "$temp_dir"; return 1; }
     if ! "$extracted_bin" version >/dev/null 2>&1; then
-        _error "下载的 sing-box 核心无法执行，已拒绝安装。"
+        _error "下载的 Biao-Box 核心无法执行，已拒绝安装。"
         rm -rf "$temp_dir"
         return 1
     fi
-    extracted_version=$("$extracted_bin" version 2>/dev/null | sed -n 's/^sing-box version \([^[:space:]]*\).*/\1/p' | head -n 1)
+    extracted_version=$("$extracted_bin" version 2>/dev/null | sed -n -E 's/^(Biao-Box|biao-box|sblite-core) version ([^[:space:]]+).*/\2/p' | head -n 1)
+    if [ -z "$extracted_version" ]; then
+        _error "下载的核心不是 Biao-Box（version 输出缺少产品名），已拒绝安装，以免与官方 sing-box 混淆。"
+        rm -rf "$temp_dir"
+        return 1
+    fi
     if [ "$extracted_version" != "$release_version" ]; then
-        _error "下载核心版本与官方发布不匹配：期望 v${release_version}，实际 v${extracted_version:-未知}。"
+        _error "下载核心版本与发布不匹配：期望 v${release_version}，实际 v${extracted_version:-未知}。"
         rm -rf "$temp_dir"
         return 1
     fi
@@ -1747,7 +2152,9 @@ _install_sing_box() {
     rm -rf "$temp_dir"
     _release_install_cache
     SINGBOX_STAGED_VERSION="$release_version"
-    _success "sing-box v${release_version} 已安全暂存: ${SINGBOX_BIN}"
+    # 脚本其余部分仍通过 /usr/local/bin/sing-box 调用；同时提供 biao-box 名称以免与官方核心混淆。
+    ln -sfn "$SINGBOX_BIN" /usr/local/bin/biao-box 2>/dev/null || true
+    _success "Biao-Box v${release_version} 已安全暂存: ${SINGBOX_BIN}"
 }
 
 _rollback_singbox_binary() {
@@ -2187,9 +2594,13 @@ _add_argo_node() {
         _info "请粘贴 Cloudflare Tunnel Token (支持直接粘贴CF网页端所给出的任何安装命令):"
         read -p "Token: " input_token
         # 自动提取 Token
+        # Cloudflare 固定隧道 Token 常见两种形态：
+        # 1) 三点分隔的 JWT（charset 为 base64url：A-Za-z0-9_-）
+        # 2) 一段标准 Base64（可能含 + / = 填充），解码后为 JSON。
+        # 旧正则 [A-Za-z0-9_-] 会截掉末尾 == 或遇到 /+ 提前截断，导致 cloudflared 报 Token 无效。
         token=$(echo "$input_token" | grep -oE 'ey[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+' | head -1)
         if [ -z "$token" ]; then
-             token=$(echo "$input_token" | grep -oE 'ey[A-Za-z0-9_-]{20,}' | head -1)
+             token=$(echo "$input_token" | grep -oE 'ey[A-Za-z0-9+/_=-]{20,}' | head -1)
         fi
         if [ -z "$token" ]; then
              token="$input_token"
@@ -2209,8 +2620,7 @@ _add_argo_node() {
         _info "  Public Hostname: ${tunnel_domain}"
         _info "  Service: http://localhost:${port}"
         echo ""
-        read -n 1 -s -r -p "确认配置无误后，按任意键继续..."
-        echo ""
+        _read_continue_key "确认配置无误后，按回车继续..."
     else
         _info "您选择了 [临时隧道] 模式。"
     fi
@@ -3177,7 +3587,7 @@ _argo_menu() {
             *) _error "无效选项" ;;
         esac
         echo ""
-        read -n 1 -s -r -p "按任意键继续..."
+        _read_continue_key "按回车继续..."
     done
 }
 
@@ -3256,6 +3666,34 @@ _create_service_files() {
         return 0
     fi
     _success "${INIT_SYSTEM} 服务创建并启用成功。"
+}
+
+# 若当前 init 应有服务定义但文件不存在，则创建并启用；已存在则保持不动。
+_ensure_service_files() {
+    [ -z "$INIT_SYSTEM" ] && _detect_init_system
+    case "$INIT_SYSTEM" in
+        systemd|openrc)
+            if [ -z "$SERVICE_FILE" ]; then
+                _detect_init_system
+            fi
+            if [ -z "$SERVICE_FILE" ]; then
+                _error "无法确定服务文件路径，无法创建 ${INIT_SYSTEM} 服务。"
+                return 1
+            fi
+            if [ ! -f "$SERVICE_FILE" ]; then
+                _create_service_files || return 1
+                if [ ! -f "$SERVICE_FILE" ]; then
+                    _error "服务文件创建失败: ${SERVICE_FILE}"
+                    return 1
+                fi
+            fi
+            ;;
+        direct)
+            mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+            touch "$LOG_FILE" 2>/dev/null || true
+            ;;
+    esac
+    return 0
 }
 
 # 每 48 小时清空一次本脚本产生的运行日志，避免小磁盘被持续写满。
@@ -3774,7 +4212,14 @@ _show_node_link() {
             local sni=$(echo "$2" | xargs)
             [[ -z "$sni" ]] && sni="$DEFAULT_SNI"
             
-            url="vless://${uuid}@${link_ip}:${port}?security=reality&encryption=none&pbk=$(_url_encode "${pk}")&fp=chrome&type=tcp&flow=${flow}&sni=${sni}&sid=${sid}#$(_url_encode "$name")"
+            url="vless://${uuid}@${link_ip}:${port}?security=reality&encryption=none&pbk=$(_url_encode "${pk}")&fp=chrome&type=tcp&flow=${flow}&sni=${sni}&sid=${sid}&support-x25519mlkem768=true#$(_url_encode "$name")"
+            ;;
+        "vless-xhttp-reality")
+            # 参数: uuid, sni, public_key, short_id, path
+            local uuid="$1" pk="$3" sid="$4" xhttp_path="${5:-/}"
+            local sni=$(echo "$2" | xargs)
+            [[ -z "$sni" ]] && sni="$DEFAULT_SNI"
+            url="vless://${uuid}@${link_ip}:${port}?security=reality&encryption=none&pbk=$(_url_encode "${pk}")&fp=chrome&type=xhttp&mode=stream-one&path=$(_url_encode "$xhttp_path")&sni=$(_url_encode "$sni")&sid=${sid}&support-x25519mlkem768=true#$(_url_encode "$name")"
             ;;
         "vless-ws-tls")
             # 参数: uuid, sni, ws_path, skip_verify
@@ -3826,7 +4271,7 @@ _show_node_link() {
         "any-reality")
             # 参数: password, sni, public_key, short_id
             local password="$1" sni="${2:-$DEFAULT_SNI}" public_key="$3" short_id="$4"
-            url="anytls://${password}@${link_ip}:${port}?security=reality&sni=${sni}&fp=chrome&pbk=$(_url_encode "${public_key}")&sid=${short_id}&type=tcp&headerType=none#$(_url_encode "$name")"
+            url="anytls://${password}@${link_ip}:${port}?security=reality&sni=${sni}&fp=chrome&pbk=$(_url_encode "${public_key}")&sid=${short_id}&type=tcp&headerType=none&support-x25519mlkem768=true#$(_url_encode "$name")"
             ;;
         "shadowsocks")
             # 参数: method, password
@@ -3878,7 +4323,7 @@ _show_node_link() {
     if [ -n "$url" ]; then
         echo ""
         local clean_url=$(echo "$url" | sed 's/&insecure=1//g' | sed 's/&pcs=[a-fA-F0-9]*//g')
-        if [ "$clean_url" != "$url" ] && [[ "$type" != "anytls" ]] && [[ "$type" != "hysteria2" ]] && [[ "$type" != "tuic" ]] && [[ "$type" != "vless-reality" ]] && [[ "$type" != "any-reality" ]]; then
+        if [ "$clean_url" != "$url" ] && [[ "$type" != "anytls" ]] && [[ "$type" != "hysteria2" ]] && [[ "$type" != "tuic" ]] && [[ "$type" != "vless-reality" ]] && [[ "$type" != "vless-xhttp-reality" ]] && [[ "$type" != "any-reality" ]]; then
             echo -e "${YELLOW}═══════════════ 🔗 直连分享链接 (含防劫持指纹) ═══════════════${NC}"
             echo -e "${CYAN}${url}${NC}"
             echo -e "${YELLOW}══════════════════════════════════════════════════════════════${NC}"
@@ -4674,7 +5119,7 @@ _create_anyreality_node() {
     local link_ip="$node_ip"
     [[ "$node_ip" == *":"* ]] && link_ip="[$node_ip]"
 
-    local share_link="anytls://${password}@${link_ip}:${port}?security=reality&sni=${server_name}&fp=chrome&pbk=$(_url_encode "$public_key")&sid=${short_id}&type=tcp&headerType=none#$(_url_encode "$name")"
+    local share_link="anytls://${password}@${link_ip}:${port}?security=reality&sni=${server_name}&fp=chrome&pbk=$(_url_encode "$public_key")&sid=${short_id}&type=tcp&headerType=none&support-x25519mlkem768=true#$(_url_encode "$name")"
     local meta_json
     meta_json=$(jq -n \
         --arg type "any-reality" \
@@ -4843,10 +5288,73 @@ _add_vless_reality() {
     _atomic_modify_json "$METADATA_FILE" ". + {\"$tag\": {\"publicKey\": \"$public_key\", \"shortId\": \"$short_id\"}}" || return 1
     
     local proxy_json=$(jq -n --arg n "$name" --arg s "$yaml_ip" --arg p "$port" --arg u "$uuid" --arg sn "$server_name" --arg pbk "$public_key" --arg sid "$short_id" \
-        '{"name":$n,"type":"vless","server":$s,"port":($p|tonumber),"uuid":$u,"tls":true,"network":"tcp","flow":"xtls-rprx-vision","servername":$sn,"client-fingerprint":"chrome","reality-opts":{"public-key":$pbk,"short-id":$sid}}')
+        '{"name":$n,"type":"vless","server":$s,"port":($p|tonumber),"uuid":$u,"tls":true,"network":"tcp","flow":"xtls-rprx-vision","servername":$sn,"client-fingerprint":"chrome","reality-opts":{"public-key":$pbk,"short-id":$sid,"support-x25519mlkem768":true}}')
     _add_node_to_yaml "$proxy_json" || { _rollback_main_node_creation "$tag"; return 1; }
     _success "VLESS + TCP + Reality + Vision 节点 [${name}] 添加成功!"
     _show_node_link "vless-reality" "$name" "$link_ip" "$port" "$tag" "$uuid" "$server_name" "$public_key" "$short_id" || return 1
+}
+
+
+_add_vless_xhttp_reality() {
+    _require_biaobox_core || return 1
+    [ -z "$server_ip" ] && server_ip=$(_get_ip)
+    local node_ip="${server_ip}"
+    [[ "$BATCH_MODE" == "true" && -n "$BATCH_IP" ]] && node_ip="$BATCH_IP"
+    local server_name="www.analog.com"
+    local port=""
+    local name=""
+    local path=""
+
+    if [ "$BATCH_MODE" = "true" ]; then
+        port="$BATCH_PORT"
+        server_name=$(echo "${BATCH_SNI}" | xargs)
+        [[ -z "$server_name" ]] && server_name="$DEFAULT_SNI"
+        path="/$(${SINGBOX_BIN} generate rand --hex 6)"
+        name="Batch-VLESS-XHTTP-Reality-${port}"
+        [ -z "$node_ip" ] && node_ip="$server_ip"
+    else
+        read -p "请输入服务器IP地址 (默认: ${server_ip}): " custom_ip
+        node_ip=${custom_ip:-$server_ip}
+        read -p "请输入伪装域名 (默认: www.analog.com): " camouflage_domain
+        server_name=${camouflage_domain:-"www.analog.com"}
+        while true; do
+            read -p "请输入监听端口: " port
+            [[ -z "$port" ]] && _error "端口不能为空" && continue
+            _check_port_conflict "$port" "tcp" && continue
+            break
+        done
+        path="/$(${SINGBOX_BIN} generate rand --hex 6)"
+        read -p "请输入 XHTTP 路径 (默认: ${path}): " custom_path
+        path=${custom_path:-$path}
+        if [[ "$path" != /* || "$path" == *[[:space:]?#]* ]]; then
+            _error "XHTTP 路径须以 / 开头，且不能包含空白、? 或 #。"
+            return 1
+        fi
+        local default_name="VLESS-XHTTP-REALITY-${port}"
+        read -p "请输入节点名称 (默认: ${default_name}): " custom_name
+        name=${custom_name:-$default_name}
+    fi
+
+    local uuid=$(${SINGBOX_BIN} generate uuid)
+    local keypair=$(${SINGBOX_BIN} generate reality-keypair)
+    local private_key=$(echo "$keypair" | awk '/PrivateKey/ {print $2}')
+    local public_key=$(echo "$keypair" | awk '/PublicKey/ {print $2}')
+    local short_id=$(${SINGBOX_BIN} generate rand --hex 8)
+    local tag="vless-xhttp-reality-in-${port}"
+    local yaml_ip="$node_ip"
+    local link_ip="$node_ip"; [[ "$node_ip" == *":"* ]] && link_ip="[$node_ip]"
+
+    local inbound_json=$(jq -n --arg t "$tag" --arg p "$port" --arg u "$uuid" --arg sn "$server_name" --arg pk "$private_key" --arg sid "$short_id" --arg pa "$path" \
+        '{"type":"vless","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"uuid":$u,"flow":""}],"tls":{"enabled":true,"server_name":$sn,"alpn":["h2"],"reality":{"enabled":true,"handshake":{"server":$sn,"server_port":443},"private_key":$pk,"short_id":[$sid]}},"transport":{"type":"xhttp","path":$pa,"mode":"auto"}}')
+    _atomic_modify_json "$CONFIG_FILE" ".inbounds += [$inbound_json] | .inbounds |= unique_by(.tag)" || return 1
+    _atomic_modify_json "$METADATA_FILE" ". + {\"$tag\": {\"publicKey\": \"$public_key\", \"shortId\": \"$short_id\"}}" || return 1
+
+    local proxy_json=$(jq -n --arg n "$name" --arg s "$yaml_ip" --arg p "$port" --arg u "$uuid" --arg sn "$server_name" --arg pbk "$public_key" --arg sid "$short_id" --arg pa "$path" \
+        '{"name":$n,"type":"vless","server":$s,"port":($p|tonumber),"uuid":$u,"tls":true,"network":"xhttp","servername":$sn,"alpn":["h2"],"client-fingerprint":"chrome","reality-opts":{"public-key":$pbk,"short-id":$sid,"support-x25519mlkem768":true},"xhttp-opts":{"path":$pa,"mode":"stream-one"}}')
+    _add_node_to_yaml "$proxy_json" || { _rollback_main_node_creation "$tag"; return 1; }
+    _success "VLESS + XHTTP + Reality 节点 [${name}] 添加成功!"
+    _info "服务端 mode=auto，客户端分享链接与 Clash/Mihomo YAML 使用 mode=stream-one；flow 为空；默认导出 support-x25519mlkem768。需要 Biao-Box 核心，官方 sing-box 无法启动该入站。"
+    _show_node_link "vless-xhttp-reality" "$name" "$link_ip" "$port" "$tag" "$uuid" "$server_name" "$public_key" "$short_id" "$path" || return 1
 }
 
 _add_vless_tcp() {
@@ -5449,12 +5957,25 @@ _add_socks() {
     _show_node_link "socks" "$name" "$display_ip" "$port" "$tag" "$username" "$password" || return 1
 }
 
+# 返回用于功能门槛比较的能力版本。Biao-Box 使用上游基线（当前为 1.14.7），
+# 官方或不带产品名的核心仍比较其自身主版本号。
+_singbox_capability_version() {
+    local raw ver
+    raw=$("${SINGBOX_BIN}" version 2>/dev/null | head -n 1)
+    ver=$(printf '%s\n' "$raw" | awk '{print $3}')
+    if printf '%s' "$raw" | grep -Eqi 'Biao-Box|biao-box'; then
+        printf '%s\n' "${BIAO_BOX_UPSTREAM_VERSION:-1.14.7}"
+        return 0
+    fi
+    printf '%s\n' "${ver%%-*}"
+}
+
 _add_snell_v6() {
     local core_version server port name tag psk inbound proxy
-    core_version=$("$SINGBOX_BIN" version 2>/dev/null | awk 'NR == 1 {print $3}')
+    core_version=$(_singbox_capability_version)
     if ! [[ "$core_version" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]] ||
         ! (( BASH_REMATCH[1] > 1 || (BASH_REMATCH[1] == 1 && BASH_REMATCH[2] >= 14) )); then
-        _error "Snell v6 需要 sing-box 1.14.0 或以上的稳定版，请通过主菜单 [15] 安装。"
+        _error "Snell v6 需要具备 sing-box 1.14.0 或以上能力的核心（Biao-Box 基于 1.14.7），请通过主菜单 [15] 安装。"
         return 1
     fi
 
@@ -5569,16 +6090,26 @@ _view_nodes() {
             _vless_fields=$(echo "$node" | jq -r '[.users[0].uuid, (.users[0].flow // ""), (.tls.reality.enabled // false | tostring), (.transport.type // ""), (.tls.enabled // false | tostring), (.tls.server_name // .tls.reality.handshake.server // "www.analog.com"), (.tls.certificate_path // ""), (.transport.path // ""), (.transport.service_name // "")] | @tsv')
             IFS=$'\t' read -r uuid flow is_reality transport_type tls_enabled tls_sn cert_path ws_path grpc_service_name <<< "$_vless_fields"
                 
-                # [加固] 确保 Reality 模式下的流量控制字段非空 (v2rayN 要求)
-                [ "$is_reality" == "true" ] && [ -z "$flow" ] && flow="xtls-rprx-vision"
+                # [加固] 确保 Reality + Vision 模式下的流量控制字段非空 (v2rayN 要求)
+                # XHTTP + Reality 不能叠加 Vision，必须保持 flow 为空。
+                if [ "$is_reality" == "true" ] && [ "$transport_type" != "xhttp" ] && [ -z "$flow" ]; then
+                    flow="xtls-rprx-vision"
+                fi
                 
-                if [ "$is_reality" == "true" ]; then
+                if [ "$is_reality" == "true" ] && [ "$transport_type" == "xhttp" ]; then
+                    local pk=$(jq -r --arg t "$tag" '.[$t].publicKey // empty' "$METADATA_FILE")
+                    local sid=$(jq -r --arg t "$tag" '.[$t].shortId // empty' "$METADATA_FILE")
+                    local sn="$tls_sn"
+                    local xhttp_path="$ws_path"
+                    [ -n "$xhttp_path" ] || xhttp_path="/"
+                    url="vless://${uuid}@${link_ip}:${port}?security=reality&encryption=none&pbk=$(_url_encode "${pk}")&fp=chrome&type=xhttp&mode=stream-one&path=$(_url_encode "$xhttp_path")&sni=$(_url_encode "$sn")&sid=${sid}&support-x25519mlkem768=true#$(_url_encode "$display_name")"
+                elif [ "$is_reality" == "true" ]; then
                     # [修复] 放弃对 Base64/Hex 密钥使用 @tsv，避免损坏
                     local pk=$(jq -r --arg t "$tag" '.[$t].publicKey // empty' "$METADATA_FILE")
                     local sid=$(jq -r --arg t "$tag" '.[$t].shortId // empty' "$METADATA_FILE")
                     local sn="$tls_sn"
                     local fp="chrome"
-                    url="vless://${uuid}@${link_ip}:${port}?security=reality&encryption=none&pbk=$(_url_encode "${pk}")&fp=${fp}&type=tcp&flow=${flow}&sni=${sn}&sid=${sid}#$(_url_encode "$display_name")"
+                    url="vless://${uuid}@${link_ip}:${port}?security=reality&encryption=none&pbk=$(_url_encode "${pk}")&fp=${fp}&type=tcp&flow=${flow}&sni=${sn}&sid=${sid}&support-x25519mlkem768=true#$(_url_encode "$display_name")"
                 elif [ "$transport_type" == "ws" ]; then
                     # ws_path 已在上方合并提取
                     local sn="$tls_sn"
@@ -6105,7 +6636,7 @@ _dns_config_menu() {
                 [ -z "$dns_address" ] && continue
                 if [[ "$dns_address" =~ [[:space:]] ]]; then
                     _error "DNS 地址不能包含空白字符。"
-                    read -n 1 -s -r -p "按任意键继续..."
+                    _read_continue_key "按回车继续..."
                     continue
                 fi
                 ;;
@@ -6121,7 +6652,7 @@ _dns_config_menu() {
                     2) dns_strategy="prefer_ipv6" ;;
                     3) dns_strategy="ipv4_only" ;;
                     4) dns_strategy="ipv6_only" ;;
-                    *) _error "无效输入。"; read -n 1 -s -r -p "按任意键继续..."; continue ;;
+                    *) _error "无效输入。"; _read_continue_key "按回车继续..."; continue ;;
                 esac
                 dns_address="$current_address"
                 if [ "$dns_address" = "未设置" ]; then
@@ -6132,11 +6663,11 @@ _dns_config_menu() {
                 echo ""
                 jq '.dns' "$CONFIG_FILE" 2>/dev/null || _error "无法读取 DNS 配置。"
                 echo ""
-                read -n 1 -s -r -p "按任意键继续..."
+                _read_continue_key "按回车继续..."
                 continue
                 ;;
             0) return ;;
-            *) _error "无效输入，请重试。"; read -n 1 -s -r -p "按任意键继续..."; continue ;;
+            *) _error "无效输入，请重试。"; _read_continue_key "按回车继续..."; continue ;;
         esac
 
         echo ""
@@ -6147,7 +6678,7 @@ _dns_config_menu() {
         fi
         _apply_dns_config "$dns_address" "$dns_strategy"
         echo ""
-        read -n 1 -s -r -p "按任意键继续..."
+        _read_continue_key "按回车继续..."
     done
 }
 
@@ -6155,7 +6686,8 @@ _detect_main_node_variant() {
     local tag="$1"
     jq -r --arg tag "$tag" '
         .inbounds[]? | select(.tag == $tag) |
-        if .type == "vless" and (.tls.reality.enabled // false) then "vless-reality"
+        if .type == "vless" and (.tls.reality.enabled // false) and .transport.type == "xhttp" then "vless-xhttp-reality"
+        elif .type == "vless" and (.tls.reality.enabled // false) then "vless-reality"
         elif .type == "vless" and .transport.type == "ws" then "vless-ws-tls"
         elif .type == "vless" and .transport.type == "grpc" then "vless-grpc-tls"
         elif .type == "vless" then "vless-tcp"
@@ -6268,9 +6800,22 @@ _refresh_modified_node_artifacts() {
             [ -n "$public_key" ] || { _error "Reality 公钥元数据缺失，无法安全重建客户端配置。"; return 1; }
             if [ "$yaml_enabled" = "true" ]; then
                 export NODE_UUID="$uuid" NODE_SNI="$sni" NODE_PUBLIC_KEY="$public_key" NODE_SHORT_ID="$short_id"
-                _atomic_modify_yaml "$CLASH_YAML_FILE" '(.proxies[] | select(.name == env(NEW_NAME))) |= (.uuid = env(NODE_UUID) | .servername = env(NODE_SNI) | .["reality-opts"]["public-key"] = env(NODE_PUBLIC_KEY) | .["reality-opts"]["short-id"] = env(NODE_SHORT_ID))' || return 1
+                _atomic_modify_yaml "$CLASH_YAML_FILE" '(.proxies[] | select(.name == env(NEW_NAME))) |= (.uuid = env(NODE_UUID) | .servername = env(NODE_SNI) | .["reality-opts"]["public-key"] = env(NODE_PUBLIC_KEY) | .["reality-opts"]["short-id"] = env(NODE_SHORT_ID) | .["reality-opts"]["support-x25519mlkem768"] = true)' || return 1
             fi
             _show_node_link "$variant" "$name" "$client_server" "$port" "$tag" "$uuid" "$sni" "$public_key" "$short_id" "xtls-rprx-vision" || return 1
+            ;;
+        vless-xhttp-reality)
+            uuid=$(printf '%s' "$node" | jq -r '.users[0].uuid')
+            sni=$(printf '%s' "$node" | jq -r '.tls.reality.handshake.server // .tls.server_name // empty')
+            public_key=$(jq -r --arg tag "$tag" '.[$tag].publicKey // empty' "$METADATA_FILE")
+            short_id=$(printf '%s' "$node" | jq -r '.tls.reality.short_id[0] // empty')
+            path=$(printf '%s' "$node" | jq -r '.transport.path // "/"')
+            [ -n "$public_key" ] || { _error "Reality 公钥元数据缺失，无法安全重建客户端配置。"; return 1; }
+            if [ "$yaml_enabled" = "true" ]; then
+                export NODE_UUID="$uuid" NODE_SNI="$sni" NODE_PUBLIC_KEY="$public_key" NODE_SHORT_ID="$short_id" NODE_PATH="$path"
+                _atomic_modify_yaml "$CLASH_YAML_FILE" '(.proxies[] | select(.name == env(NEW_NAME))) |= (.uuid = env(NODE_UUID) | .servername = env(NODE_SNI) | .network = "xhttp" | .alpn = ["h2"] | .["client-fingerprint"] = "chrome" | del(.flow) | .["reality-opts"]["public-key"] = env(NODE_PUBLIC_KEY) | .["reality-opts"]["short-id"] = env(NODE_SHORT_ID) | .["reality-opts"]["support-x25519mlkem768"] = true | .["xhttp-opts"].path = env(NODE_PATH) | .["xhttp-opts"].mode = "stream-one")' || return 1
+            fi
+            _show_node_link "$variant" "$name" "$client_server" "$port" "$tag" "$uuid" "$sni" "$public_key" "$short_id" "$path" || return 1
             ;;
         vless-ws-tls|vless-grpc-tls)
             uuid=$(printf '%s' "$node" | jq -r '.users[0].uuid')
@@ -7065,7 +7610,7 @@ _modify_node_apply() (
             ;;
         identity)
             case "$variant" in
-                vless-reality|any-reality)
+                vless-reality|vless-xhttp-reality|any-reality)
                     _atomic_modify_json "$CONFIG_FILE" '
                         (.inbounds[] | select(.tag == $tag) | .tls.server_name) = $sni
                         | (.inbounds[] | select(.tag == $tag) | .tls.reality.handshake.server) = $sni
@@ -7101,7 +7646,7 @@ _modify_node_apply() (
             ;;
         transport)
             case "$variant" in
-                vless-ws-tls|trojan-ws-tls)
+                vless-ws-tls|trojan-ws-tls|vless-xhttp-reality)
                     _atomic_modify_json "$CONFIG_FILE" '(.inbounds[] | select(.tag == $tag) | .transport.path) = $value' --arg tag "$tag" --arg value "$arg1" || return 1 ;;
                 vless-grpc-tls)
                     _atomic_modify_json "$CONFIG_FILE" '(.inbounds[] | select(.tag == $tag) | .transport.service_name) = $value' --arg tag "$tag" --arg value "$arg1" || return 1 ;;
@@ -7110,7 +7655,7 @@ _modify_node_apply() (
             restart_needed=1
             ;;
         reality_keys)
-            [[ "$variant" == "vless-reality" || "$variant" == "any-reality" ]] || return 1
+            [[ "$variant" == "vless-reality" || "$variant" == "vless-xhttp-reality" || "$variant" == "any-reality" ]] || return 1
             local keypair private_key public_key short_id
             keypair=$(${SINGBOX_BIN} generate reality-keypair) || return 1
             private_key=$(printf '%s\n' "$keypair" | awk '/PrivateKey/ {print $2; exit}')
@@ -7276,10 +7821,11 @@ _modify_node() {
         *) echo "  4) 修改认证信息" ;;
     esac
     case "$variant" in
-        vless-reality|any-reality|shadowsocks-shadowtls) echo "  5) 修改伪装域名/SNI" ;;
+        vless-reality|vless-xhttp-reality|any-reality|shadowsocks-shadowtls) echo "  5) 修改伪装域名/SNI" ;;
         vless-ws-tls|vless-grpc-tls|trojan-ws-tls|anytls|hysteria2|tuic) echo "  5) 修改 SNI 与证书" ;;
     esac
     case "$variant" in
+        vless-xhttp-reality) echo "  6) 重新生成 Reality 密钥和 Short ID"; echo "  7) 修改 XHTTP 路径" ;;
         vless-reality|any-reality) echo "  6) 重新生成 Reality 密钥和 Short ID" ;;
         vless-ws-tls|trojan-ws-tls) echo "  6) 修改 WebSocket 路径" ;;
         vless-grpc-tls) echo "  6) 修改 gRPC serviceName" ;;
@@ -7343,7 +7889,7 @@ _modify_node() {
             ;;
         5)
             case "$variant" in
-                vless-reality|any-reality)
+                vless-reality|vless-xhttp-reality|any-reality)
                     current=$(printf '%s' "$expected_node" | jq -r '.tls.reality.handshake.server // .tls.server_name // empty')
                     read -r -p "请输入新伪装域名/SNI (当前: ${current}): " value
                     [[ "$value" =~ ^[A-Za-z0-9._-]+$ ]] || { _error "域名/SNI 格式无效。"; return 1; }
@@ -7381,7 +7927,7 @@ _modify_node() {
             ;;
         6)
             case "$variant" in
-                vless-reality|any-reality)
+                vless-reality|vless-xhttp-reality|any-reality)
                     read -r -p "重新生成后旧客户端将立即失效，确认继续？[y/N]: " confirm
                     [[ "$confirm" =~ ^[Yy]$ ]] || return
                     _modify_node_apply "$tag" "$expected_node" "$expected_metadata" "$proxy_name" reality_keys
@@ -7408,6 +7954,15 @@ _modify_node() {
             esac
             ;;
         7)
+            if [ "$variant" = "vless-xhttp-reality" ]; then
+                current=$(printf '%s' "$expected_node" | jq -r '.transport.path // "/"')
+                read -r -p "请输入新 XHTTP 路径 (当前: ${current}): " value
+                if [[ "$value" != /* || "$value" == *[[:space:]?#]* ]]; then
+                    _error "XHTTP 路径须以 / 开头，且不能包含空白、? 或 #。"
+                    return 1
+                fi
+                _confirm_node_change "$tag" "$expected_node" "$expected_metadata" "$proxy_name" transport "$value"
+            else
             [ "$variant" = "hysteria2" ] || { _error "该节点没有端口跳跃。"; return 1; }
             current=$(jq -r --arg tag "$tag" '.[$tag].portHopping // "未启用"' "$METADATA_FILE")
             read -r -p "请输入新跳跃范围 start-end，输入 none 关闭 (当前: ${current}): " value
@@ -7416,6 +7971,7 @@ _modify_node() {
                 [ "${BASH_REMATCH[1]}" -ge 1 ] && [ "${BASH_REMATCH[2]}" -le 65535 ] && [ "${BASH_REMATCH[1]}" -le "${BASH_REMATCH[2]}" ] || { _error "跳跃范围无效。"; return 1; }
             fi
             _confirm_node_change "$tag" "$expected_node" "$expected_metadata" "$proxy_name" hy2_hop "$value"
+            fi
             ;;
         8)
             [ "$variant" = "hysteria2" ] || { _error "该节点没有带宽参数。"; return 1; }
@@ -7560,7 +8116,8 @@ _update_script_locked() {
     fi
     fixed_version=$(sed -nE 's/^(export[[:space:]]+)?SINGBOX_FIXED_VERSION="([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/v\2/p' "$SELF_SCRIPT_PATH" | tail -n 1)
     _info "主脚本：${SELF_SCRIPT_PATH}"
-    _info "固定核心目标：${fixed_version:-未识别到明确版本}"
+    _info "官方锁定目标：${fixed_version:-未识别到明确版本}"
+    _info "自维护版安装来源：${BIAO_BOX_REPO} 最新稳定版（不锁定某一产品号）"
 
     # yq 是独立工具，不参与脚本文件事务；失败时明确提示，不伪报全部成功。
     if ! _install_yq; then
@@ -7582,90 +8139,181 @@ _update_script() {
 # 守卫函数：检查 sing-box 核心是否已安装
 _require_singbox() {
     if [ ! -f "${SINGBOX_BIN}" ]; then
-        _error "此功能需要先安装 Sing-box 核心。请前往主菜单【核心管理】-> [15] 进行安装。"
+        _error "此功能需要先安装官方 sing-box 或自维护 Biao-Box 核心。请前往主菜单【核心管理】-> [15] 进行安装。"
         return 1
     fi
     return 0
 }
 
-# [安装/更新 Sing-box 核心] — 最新稳定版或固定版
+# 当前 /usr/local/bin/sing-box 是否为自维护 Biao-Box。
+_singbox_core_is_biaobox() {
+    [ -x "${SINGBOX_BIN}" ] || return 1
+    local ver
+    ver=$(${SINGBOX_BIN} version 2>/dev/null | head -n 1)
+    printf '%s' "$ver" | grep -Eqi 'biaobox|Biao-Box'
+}
+
+# 列出主配置与中转配置中已部署的 XHTTP 入站标签（去重）。
+_singbox_xhttp_inbound_tags() {
+    local file seen="" tag
+    for file in         "${CONFIG_FILE:-}"         "${MAIN_CONFIG_FILE:-}"         "${RELAY_CONFIG_FILE:-}"         "${SINGBOX_DIR}/config.json"         "${SINGBOX_DIR}/relay.json"
+    do
+        [ -n "$file" ] && [ -f "$file" ] || continue
+        case " ${seen} " in
+            *" ${file} "*) continue ;;
+        esac
+        seen="${seen} ${file}"
+        while IFS= read -r tag; do
+            [ -n "$tag" ] && printf '%s\n' "$tag"
+        done < <(jq -r '.inbounds[]? | select((.transport.type // "") == "xhttp") | .tag // empty' "$file" 2>/dev/null)
+    done | awk 'NF && !seen[$0]++'
+}
+
+# 已部署 XHTTP 入站时禁止安装/切换到官方核心，且必须在替换二进制之前返回。
+_refuse_official_core_if_xhttp_present() {
+    local tags tag_list
+    tags=$(_singbox_xhttp_inbound_tags) || tags=""
+    [ -n "$tags" ] || return 0
+    tag_list=$(printf '%s\n' "$tags" | paste -sd ', ' -)
+    _error "当前配置已部署 XHTTP 入站（${tag_list}），官方 sing-box 无法启动这些入站，已禁止切换到官方核心。"
+    _info "请先删除这些 XHTTP 入站，或继续使用主菜单 [15] → [3] 自维护 Biao-Box。"
+    return 1
+}
+
+# XHTTP 入站只能由本仓库维护的 Biao-Box 运行。
+_require_biaobox_core() {
+    _require_singbox || return 1
+    if ! _singbox_core_is_biaobox; then
+        local ver
+        ver=$(${SINGBOX_BIN} version 2>/dev/null | head -n 1)
+        _error "当前核心不是 Biao-Box（${ver:-未知}）。官方 sing-box 无法启动 VLESS + XHTTP + Reality 入站。"
+        _info "请前往主菜单 [15] → [3] 安装自维护版 Biao-Box。"
+        return 1
+    fi
+    return 0
+}
+
+# [安装/更新核心] — 官方最新稳定版、自维护版、官方锁定版
 _install_or_update_singbox() {
-    local current_ver="未安装" choice confirm
+    local current_ver="未安装" current_label="未安装" choice confirm lock_ver ver_line
     if [ -f "${SINGBOX_BIN}" ]; then
-        current_ver=$(${SINGBOX_BIN} version 2>/dev/null | head -n1 | awk '{print $3}')
+        ver_line=$(${SINGBOX_BIN} version 2>/dev/null | head -n1)
+        current_ver=$(printf '%s' "$ver_line" | awk '{print $3}')
         [ -n "$current_ver" ] || current_ver="未知"
+        if printf '%s' "$ver_line" | grep -Eqi 'Biao-Box|biao-box|sblite-core'; then
+            current_label="自维护 Biao-Box v${current_ver}"
+        else
+            current_label="官方 sing-box v${current_ver}"
+        fi
     fi
 
     clear
     echo -e "${CYAN}"
     echo '  ╔═══════════════════════════════════════╗'
-    echo '  ║       安装/更新 Sing-box 核心         ║'
+    echo '  ║           安装/更新核心               ║'
     echo '  ╚═══════════════════════════════════════╝'
     echo -e "${NC}"
+    _info "官方核心来自 SagerNet/sing-box；自维护版来自 ${BIAO_BOX_REPO}。"
+    _warn "VLESS + XHTTP + Reality 必须使用自维护 Biao-Box；官方 sing-box 无法启动该入站。"
     if [ "$current_ver" = "未安装" ]; then
-        echo -e "  当前版本: ${YELLOW}未安装${NC}"
+        echo -e "  当前核心: ${YELLOW}未安装${NC}"
     else
-        echo -e "  当前版本: ${GREEN}v${current_ver}${NC}"
+        echo -e "  当前核心: ${GREEN}${current_label}${NC}"
     fi
 
-    if _singbox_core_is_locked; then
-        echo -e "  版本策略: ${YELLOW}固定版（目标 v${SINGBOX_FIXED_VERSION}）${NC}"
-        if [ "$current_ver" != "$SINGBOX_FIXED_VERSION" ]; then
-            _warn "当前核心与固定版目标不同，请选择 [2] 安装 v${SINGBOX_FIXED_VERSION}。"
+    if lock_ver=$(_singbox_official_lock_version); then
+        if [ "$lock_ver" = "$SINGBOX_FIXED_VERSION" ]; then
+            echo -e "  版本策略: ${YELLOW}官方锁定（目标 v${SINGBOX_FIXED_VERSION}）${NC}"
+        else
+            echo -e "  版本策略: ${YELLOW}官方锁定（锁文件 v${lock_ver}，脚本目标 v${SINGBOX_FIXED_VERSION}）${NC}"
+            _warn "可用 [2] 安装并更新为官方锁定版 v${SINGBOX_FIXED_VERSION}；[1] 官方升级仍被拒绝，[3] 仍可改装自维护版。"
         fi
     else
-        echo -e "  版本策略: ${GREEN}跟随最新稳定版${NC}"
+        echo -e "  版本策略: ${GREEN}未锁定（[1] 跟随官方最新稳定版）${NC}"
     fi
     echo ""
-    echo -e "    ${GREEN}[1]${NC} 安装/更新最新稳定版"
-    echo -e "    ${GREEN}[2]${NC} 安装固定版 v${SINGBOX_FIXED_VERSION}（安装后禁止升级）"
+    echo -e "    ${GREEN}[1]${NC} 安装/更新官方最新稳定版（SagerNet/sing-box，跟随 latest）"
+    echo -e "    ${GREEN}[2]${NC} 安装官方锁定版 v${SINGBOX_FIXED_VERSION}（安装后禁止官方升级）"
+    echo -e "    ${GREEN}[3]${NC} 安装自维护版（Biao-Box，${BIAO_BOX_REPO} 最新稳定版）"
     echo -e "    ${YELLOW}[0]${NC} 返回主菜单"
     echo ""
-    read -r -p "  请选择 [0-2]: " choice
+    read -r -p "  请选择 [0-3]: " choice
     case "$choice" in
         1)
             if _singbox_core_is_locked; then
-                _error "固定版锁已启用，无法切换到跟随最新稳定版。"
-                _info "请选择 [2] 安装或重装固定版 v${SINGBOX_FIXED_VERSION}。"
+                _error "官方锁定已启用，无法通过 [1] 升级官方核心。"
+                _info "可用 [2] 重装官方锁定版 v${SINGBOX_FIXED_VERSION}，或选择 [3] 改装自维护版。"
                 return 1
             fi
             _do_update_singbox latest
             ;;
         2)
             if ! _singbox_core_is_locked; then
-                _warn "安装完成后，脚本将永久锁定 v${SINGBOX_FIXED_VERSION}，后续菜单不再允许核心升级。"
-                read -r -p "  确认安装并锁定固定版？(y/N): " confirm
-                [[ "$confirm" =~ ^[Yy]$ ]] || { _info "已取消固定版安装。"; return 0; }
+                _warn "安装完成后将锁定官方 sing-box v${SINGBOX_FIXED_VERSION}，之后不能通过 [1] 升级官方核心。仍可改装 [3] 自维护版。"
+                read -r -p "  确认安装并锁定官方 v${SINGBOX_FIXED_VERSION}？(y/N): " confirm
+                [[ "$confirm" =~ ^[Yy]$ ]] || { _info "已取消官方锁定版安装。"; return 0; }
             fi
-            _do_update_singbox "$SINGBOX_FIXED_VERSION"
+            _do_update_singbox official-locked
+            ;;
+        3)
+            if _singbox_core_is_locked; then
+                _warn "当前已启用官方锁定。改装自维护版不会解除官方锁，之后仍不能通过 [1] 升级官方核心。"
+                read -r -p "  确认改装自维护版 Biao-Box？(y/N): " confirm
+                [[ "$confirm" =~ ^[Yy]$ ]] || { _info "已取消自维护版安装。"; return 0; }
+            fi
+            _do_update_singbox biaobox
             ;;
         0) return 0 ;;
-        *) _error "无效输入，请选择 [0-2]。"; return 1 ;;
+        *) _error "无效输入，请选择 [0-3]。"; return 1 ;;
     esac
 }
 
-# 执行 sing-box 核心的安装/更新
+# 执行官方 / 自维护核心的安装或更新。
+# 目标：latest（官方最新稳定版）、official-locked（官方锁定版）、biaobox（自维护版）。
 _do_update_singbox() {
-    local install_target="${1:-latest}"
-    if [ "$install_target" = "latest" ] && _singbox_core_is_locked; then
-        _error "固定版锁已启用，拒绝执行 sing-box 核心升级。"
-        return 1
-    fi
+    local install_target="${1:-latest}" family="official"
     case "$install_target" in
-        latest|"$SINGBOX_FIXED_VERSION") ;;
-        *) _error "无效的 sing-box 安装目标: ${install_target}"; return 1 ;;
+        latest|official-latest)
+            install_target="latest"
+            if _singbox_core_is_locked; then
+                _error "官方锁定已启用，拒绝执行官方核心升级。"
+                _info "可用 [15] → [2] 重装官方锁定版，或 [15] → [3] 改装自维护版。"
+                return 1
+            fi
+            ;;
+        official-locked|"$SINGBOX_FIXED_VERSION")
+            install_target="official-locked"
+            ;;
+        biaobox)
+            family="biaobox"
+            ;;
+        *)
+            _error "无效的核心安装目标: ${install_target}"
+            return 1
+            ;;
     esac
 
-    _info "--- 安装/更新 Sing-box 核心 ---"
+    if [ "$family" != "biaobox" ]; then
+        # 在安装依赖和替换官方二进制之前拦截已部署的 XHTTP 入站。
+        _refuse_official_core_if_xhttp_present || return 1
+    fi
+
+    if [ "$family" = "biaobox" ]; then
+        _info "--- 安装/更新自维护版 Biao-Box ---"
+    elif [ "$install_target" = "official-locked" ]; then
+        _info "--- 安装官方锁定版 sing-box v${SINGBOX_FIXED_VERSION} ---"
+    else
+        _info "--- 安装/更新官方最新稳定版 sing-box ---"
+    fi
     # 更新核心时复用已验证的依赖缓存，避免在 128M 容器中再次触发 apk
     # 的高峰内存占用；缓存缺项时 _install_dependencies 仍会自愈安装。
     _install_dependencies
     if ! _install_sing_box "$install_target"; then
-        _error "Sing-box 核心安装/更新失败。"
+        _error "核心安装/更新失败。"
         return 1
     fi
 
-    _success "sing-box 核心已暂存，正在执行配置和服务验证。"
+    _success "核心已暂存，正在执行配置和服务验证。"
     if [ ! -f "${CONFIG_FILE}" ] || [ ! -f "${CLASH_YAML_FILE}" ]; then
         _info "检测到主配置文件缺失，正在初始化..."
         _initialize_config_files || { _rollback_singbox_binary; return 1; }
@@ -7692,9 +8340,9 @@ _do_update_singbox() {
         return 1
     fi
 
-    if [ "$install_target" = "$SINGBOX_FIXED_VERSION" ]; then
+    if [ "$install_target" = "official-locked" ]; then
         if ! _write_singbox_core_lock; then
-            _error "固定版本锁写入失败，正在恢复旧核心。"
+            _error "官方锁定写入失败，正在恢复旧核心。"
             _manage_service stop >/dev/null 2>&1 || true
             _rollback_singbox_binary
             if [ -x "$SINGBOX_BIN" ]; then _manage_service restart >/dev/null 2>&1 || true; fi
@@ -7703,10 +8351,12 @@ _do_update_singbox() {
         _secure_state_permissions
     fi
     _commit_singbox_binary
-    if [ "$install_target" = "$SINGBOX_FIXED_VERSION" ]; then
-        _success "[主] 服务已使用固定核心 v${SINGBOX_FIXED_VERSION} 启动，版本升级锁已生效。"
+    if [ "$install_target" = "official-locked" ]; then
+        _success "[主] 服务已使用官方锁定核心 v${SINGBOX_FIXED_VERSION} 启动，官方升级锁已生效（仍可改装自维护版）。"
+    elif [ "$family" = "biaobox" ]; then
+        _success "[主] 服务已使用自维护 Biao-Box v${SINGBOX_STAGED_VERSION:-未知} 启动，更新已提交。"
     else
-        _success "[主] 服务已使用最新稳定核心 v${SINGBOX_STAGED_VERSION:-未知} 启动，更新已提交。"
+        _success "[主] 服务已使用官方最新稳定核心 v${SINGBOX_STAGED_VERSION:-未知} 启动，更新已提交。"
     fi
 }
 
@@ -8031,7 +8681,7 @@ _main_menu() {
         if [ -f "$SINGBOX_BIN" ]; then
             sb_version=" v$($SINGBOX_BIN version 2>/dev/null | head -n1 | awk '{print $3}')"
             if _singbox_core_is_locked; then
-                sb_version="${sb_version} [固定]"
+                sb_version="${sb_version} [官方锁定]"
             fi
             if [ "$INIT_SYSTEM" == "systemd" ]; then
                 if systemctl is-active --quiet sing-box 2>/dev/null; then
@@ -8148,7 +8798,7 @@ _main_menu() {
         
         # 核心管理
         echo -e "  ${CYAN}【核心管理】${NC}"
-        echo -e "    ${GREEN}[15]${NC} 安装/更新 Sing-box 核心"
+        echo -e "    ${GREEN}[15]${NC} 安装/更新核心"
         echo -e "    ${GREEN}[16]${NC} 安装/更新 Xray 核心"
         echo -e "    ${RED}[17]${NC} 卸载脚本"
         echo ""
@@ -8189,7 +8839,7 @@ _main_menu() {
             *) _error "无效输入，请重试。" ;;
         esac
         echo
-        read -n 1 -s -r -p "按任意键返回主菜单..."
+        _read_continue_key "按回车返回主菜单..."
     done
 }
 
@@ -8207,7 +8857,7 @@ _main_menu() {
         # 仅简单的环境预判
         if [ "$INIT_SYSTEM" == "direct" ]; then
             _error "未能识别系统初始化环境 (systemd/openrc)，定时重启功能暂不可用。"
-            read -n 1 -s -r -p "按任意键返回..."
+            _read_continue_key "按回车返回..."
             return
         fi
 
@@ -8413,7 +9063,7 @@ EOF
     esac
     
     echo ""
-    read -n 1 -s -r -p "按任意键继续..."
+    _read_continue_key "按回车继续..."
 }
 
 # 主节点创建必须作为一个整体提交：协议生成器会依次修改 JSON、YAML、
@@ -8609,8 +9259,8 @@ _batch_create_nodes() {
     local ss_occurences=0
 
     for pid in $proto_ids; do
-        if [[ ! "$pid" =~ ^(1|2|3|4|5|6|7|8|9|10)$ ]]; then
-            _error "协议 ID $pid 无效，请输入 1-10 范围内的协议编号。"
+        if [[ ! "$pid" =~ ^(1|2|3|4|5|6|7|8|9|10|13)$ ]]; then
+            _error "协议 ID $pid 无效，请输入 1-10 或 13 的协议编号。"
             return 1
         fi
         if [[ "$pid" =~ ^(2|3|4)$ ]]; then
@@ -8623,7 +9273,7 @@ _batch_create_nodes() {
             ((ss_occurences++))
         fi
         [[ "$pid" =~ ^(6|8)$ ]] && has_complex=true
-        [[ "$pid" =~ ^(1|4|5|6|7)$ ]] && has_sni_req=true
+        [[ "$pid" =~ ^(1|4|5|6|7|13)$ ]] && has_sni_req=true
         [[ "$pid" == "6" ]] && has_hy2=true
     done
 
@@ -8808,6 +9458,7 @@ _batch_create_nodes() {
                 7) _add_tuic || batch_failed=true ;;
                 9) _add_vless_tcp || batch_failed=true ;;
                 10) _add_socks || batch_failed=true ;;
+                13) _add_vless_xhttp_reality || batch_failed=true ;;
             esac
             [ "$batch_failed" = false ] || break
             ((bulk_idx++))
@@ -8853,6 +9504,7 @@ _show_add_node_menu() {
     echo -e "    ${GREEN}[9]${NC} VLESS (TCP)"
     echo -e "    ${GREEN}[10]${NC} SOCKS5"
     echo -e "    ${GREEN}[12]${NC} Snell v6"
+    echo -e "    ${GREEN}[13]${NC} VLESS + XHTTP + Reality"
     echo ""
     
     echo -e "  ${CYAN}【快捷功能】${NC}"
@@ -8863,7 +9515,7 @@ _show_add_node_menu() {
     echo -e "    ${YELLOW}[0]${NC} 返回主菜单"
     echo ""
     
-    read -p "  请输入选项 [0-12]: " choice
+    read -p "  请输入选项 [0-13]: " choice
 
     # 如果输入包含逗号或空格，自动进入批量处理模式
     if [[ "$choice" == *","* ]] || [[ "$choice" == *" "* ]]; then
@@ -8884,6 +9536,7 @@ _show_add_node_menu() {
         10) _run_main_create_transaction _add_socks ;;
         11) _run_main_create_transaction _batch_create_nodes ;;
         12) _run_main_create_transaction _add_snell_v6 ;;
+        13) _run_main_create_transaction _add_vless_xhttp_reality ;;
         0) return ;;
         *) _error "无效输入，请重试。"; return 1 ;;
     esac
