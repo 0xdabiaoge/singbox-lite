@@ -2,7 +2,7 @@
 
 一套面向 Linux 服务器的 sing-box + Xray 双核心管理脚本，提供节点创建、服务管理、落地/中转、第三方节点导入、端口转发、Argo 隧道和 Clash/Mihomo 配置输出。
 
-当前文档按以下脚本版本整理：`singbox.sh v124`、`advanced_relay.sh v22`、`xray_manager.sh v3.1.5`。
+当前文档按以下脚本版本整理：`singbox.sh v125`、`advanced_relay.sh v23`、`xray_manager.sh v3.1.5`。
 
 > 脚本需要 root 权限。请仅在拥有管理权或明确授权的服务器和网络中使用。
 
@@ -231,14 +231,16 @@ sing-box 中 HTTPS 代理的出站类型仍为 `http`，通过 `tls.enabled: tru
 ### 方式一：本机节点 Token
 
 1. 在落地机进入主菜单 `[18]` → `[1]`，选择可导出的本机节点。
-2. 脚本生成 `ENC2` 加密 Token 和独立解密口令。
+2. 脚本先给该节点追加一个专属用户（名称形如 `relay-<编号>`），再生成 `ENC2` 加密 Token 与独立解密口令；Token 只携带这个专属用户的凭据。
 3. 使用不同渠道传递 Token 与口令。
-4. 在中转机进入 `[18]` → `[2]`，导入 Token 并输入口令。
+4. 在中转机进入 `[18]` → `[2]`，导入 Token 并输入口令；脚本会显示该 Token 的凭据编号。
 5. 选择中转入口协议、监听端口、SNI 和节点名称。
 
-新版 Token 使用 AES-256-CBC + PBKDF2，并把密文与口令分开显示。旧版 `ENC` 和 Base64 Token 仍可兼容导入，但会给出安全警告。
+新版 Token 使用 AES-256-CBC + PBKDF2，并把密文与口令分开显示；加密的载荷是带 `token_version` 的信封，含凭据编号、落地节点与作用域。旧版 `ENC`、Base64 与裸 outbound Token 仍可兼容导入，但会给出安全警告。
 
 当前文档化的 Token 兼容范围是：原生 TCP/Reality/WS 类型的 VLESS、Trojan-WS、经典 Shadowsocks、Hysteria2、TUIC 和 AnyTLS。SS2022 会从 Token 列表中隐藏；VLESS gRPC、Any-Reality、ShadowTLS 组合和 SOCKS5 不应视为已保证的 Token 导出类型。
+
+凭据作用域让撤销粒度落在单条链路上：直连客户端使用的用户不受影响，删除一条中转链路的专属用户即可收回该链路的落地权限，落地机 `[18]` → `[9]` 提供对应入口。根密码型 Shadowsocks 与 HTTP/HTTPS 代理入口没有 `users[]`，仍复用节点自身凭据，撤销只能靠修改节点密码。
 
 ### 方式二：第三方落地节点
 
@@ -259,6 +261,12 @@ sing-box 中 HTTPS 代理的出站类型仍为 `http`，通过 `tls.enabled: tru
 - Shadowsocks `aes-256-gcm`
 
 创建、删除和修改中转路由都使用事务快照；配置检查或服务重启失败时会尝试恢复原状态。
+
+### 撤销中转专属凭据
+
+入口：主菜单 `[18]` → `[9]`。列表显示凭据编号、用户、落地节点、创建时间与状态（在册 / 节点或用户已不存在）；撤销在事务内完成：先确认该节点撤销后仍保留其他用户，再删除专属用户、清理台账并重启服务，失败则回滚配置与台账。删除或清空中转链路时，脚本会提示仍需回收的凭据编号。
+
+落地机与中转机的中转脚本版本需要一致：v2 Token 信封只能被同一版本的 `advanced_relay.sh` 解析，旧版中转机会在导入时直接报 Token 解析失败。
 
 ## 端口转发
 
@@ -637,3 +645,12 @@ Xray 与 sing-box 使用独立的服务和 JSON 配置，但共享 `/usr/local/e
 - `[5] 修改节点` → `2) 修改客户端连接地址` 由纯手输改为同一套候选列表，当前值作为回退。
 - 伪装域名绑定校验 `_camouflage_local_ips` 并入本机地址全集，域名解析到附加 IP 或第二个 IPv6 不再被判「未指向本机」。
 - 新增 `tests/test_multi_ip.sh`（假 `ip` 命令，不依赖网卡与外网）并接入 CI；`SCRIPT_VERSION` 递增到 123。
+
+### v125：中转 Token 凭据作用域化
+
+- 落地 Token 不再复制节点自身凭据：生成前给目标节点追加 `relay-<编号>` 专属用户，Token 只携带该用户凭据；旧版 `ENC`、Base64 与裸 outbound Token 仍可导入。
+- Token 外层改为 `token_version: 2` 信封（`token_id` / `scope` / `landing` + `outbound`），中转机导入时显示凭据编号并写入 `relay_links.json`；删除与清空链路时提示待回收编号。
+- 新增落地机 `[9] 撤销中转专属凭据`：列出编号与在册状态，事务内摘除对应用户、清理台账并重启服务；节点只剩一个用户时拒绝撤销，节点已删除时只清台账。
+- 事务恢复新增 `landing` 类型，快照覆盖 `config.json` 与 `relay_tokens.json`；`_atomic_modify_json` 支持透传 jq 参数。
+- 新增 `tests/test_relay_scope.sh`（61 项断言，覆盖凭据形状、绑定、回滚、撤销、信封兼容与流程结构）并接入 CI。
+- `advanced_relay.sh` 菜单版本 v23，`singbox.sh` v125。
