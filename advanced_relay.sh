@@ -1850,6 +1850,28 @@ _relay_scope_token_id() {
 
 _relay_scope_user_name() { printf 'relay-%s' "$1"; }
 
+_relay_token_type_supported() { # 协议类型
+    # 与 _landing_config 的出站构造器共用同一份清单：先判类型，绑定才不会白做。
+    case "${1:-}" in
+        vless|shadowsocks|trojan|hysteria2|tuic|anytls) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+_relay_scope_discard() { # 凭据编号
+    # 绑定成功但 Token 没能签发出去时必须立刻回收：否则落地侧会留下一条永远用不上、
+    # 却仍然有效的凭据，用户只能自己去 [9] 里翻出来撤销。
+    local id="${1:-}"
+    [ -n "$id" ] || return 0
+    [ -s "$RELAY_TOKEN_FILE" ] || return 0
+    jq -e --arg id "$id" 'has($id)' "$RELAY_TOKEN_FILE" >/dev/null 2>&1 || return 0
+    if ! _relay_scope_unbind "$id"; then
+        _error "专属凭据 ${id} 回收失败，请在本机【进阶功能】-> [9] 手动撤销"
+        return 1
+    fi
+    _warn "已回收本次未签发 Token 的专属凭据 ${id}"
+}
+
 _relay_scope_credential() { # uuid|password
     local out=""
     case "$1" in
@@ -2201,7 +2223,12 @@ _landing_config() {
     fi
 
     # 凭据作用域：只把该链路专属用户的凭据放进 Token，直连客户端凭据不外流。
+    # 协议必须先能构造 outbound 再谈绑定，否则绑定成功后才会落进 case 的兜底分支。
     local token_id="" token_scope="none" scope_user_json=""
+    if ! _relay_token_type_supported "$type"; then
+        _error "暂不支持对协议 [$type] 自动生成 Token。"
+        return
+    fi
     if _relay_scope_supported "$selected_node"; then
         local scope_uuid="" scope_pw=""
         token_id=$(_relay_scope_token_id) || { _error "生成凭据编号失败"; return 1; }
@@ -2388,9 +2415,10 @@ _landing_config() {
         token_payload=$(_relay_token_payload "$tag" "$type" "$outbound_json" "$token_id" "$token_scope") || token_payload=""
         if [ -z "$token_payload" ]; then
             _error "Token 载荷构造失败"
+            _relay_scope_discard "$token_id"
             return
         fi
-        passphrase=$(openssl rand -hex 32) || { _error "生成 Token 口令失败"; return; }
+        passphrase=$(openssl rand -hex 32) || { _error "生成 Token 口令失败"; _relay_scope_discard "$token_id"; return; }
         encrypted_token=$(printf '%s' "$token_payload" | openssl enc -aes-256-cbc -pbkdf2 -salt -a -A -pass fd:3 3<<<"$passphrase" 2>/dev/null)
         if [ -n "$encrypted_token" ]; then
             local token_final="ENC2:${encrypted_token}"
@@ -2405,11 +2433,13 @@ _landing_config() {
             fi
         else
             _error "Token 加密失败；为避免明文泄露，本次不再回退到 Base64"
+            _relay_scope_discard "$token_id"
             return
         fi
         _info "使用说明: 请在中转机上使用 [2] 导入此 Token。"
     else
         _error "Token 生成失败。"
+        _relay_scope_discard "$token_id"
     fi
     
     read -p "  按回车继续..."
@@ -2995,8 +3025,6 @@ _view_relays() {
         [ -n "$link" ] && echo -e "      分享链接: ${CYAN}${link}${NC}"
         echo "  -------------------------------------------------"
         ((i++))
-        echo "  -------------------------------------------------"
-        ((i++))
     done <<< "$rules"
     
     echo ""
@@ -3175,7 +3203,6 @@ _delete_relay() {
 
     local node_name_yaml="" port_hopping="" token_id_yaml=""
     if [ -f "$LINKS_FILE" ]; then
-        node_name_yaml=$(jq -r --arg t "$in_tag" '.[$t].node_name // empty' "$LINKS_FILE")
         node_name_yaml=$(jq -r --arg t "$in_tag" '.[$t].node_name // empty' "$LINKS_FILE")
         port_hopping=$(jq -r --arg t "$in_tag" '.[$t].port_hopping // empty' "$LINKS_FILE")
         token_id_yaml=$(jq -r --arg t "$in_tag" '.[$t].token_id // empty' "$LINKS_FILE")
@@ -4663,7 +4690,7 @@ _menu() {
         echo -e "${CYAN}"
         echo "  ╔═══════════════════════════════════════╗"
         echo "  ║       singbox-lite 进阶转发管理       ║"
-        echo "  ║                (v24)                  ║"
+        echo "  ║                (v25)                  ║"
         echo "  ╚═══════════════════════════════════════╝"
         echo -e "${NC}"
 

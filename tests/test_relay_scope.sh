@@ -5,7 +5,7 @@
 #         失败路径回滚配置并删除本次新建的台账文件；
 #         撤销只摘除专属用户，且拒绝把节点用户清空；
 #         Token 信封与旧版裸 outbound 双向兼容；
-#         生成流程结构：专属凭据先于 Token 加密，删除/菜单有回收入口。
+#         生成流程结构：专属凭据先于 Token 加密；landing 快照把两份文件一起恢复。
 # 依赖: bash、jq、sed、grep、awk、mktemp、od
 # 用法: bash tests/test_relay_scope.sh
 set -uo pipefail
@@ -272,8 +272,19 @@ check "绑定失败时不生成 Token" "yes" \
 unbind_rc=$(sed -n '/^_relay_scope_unbind() {/,/^}$/p' "$ROOT/advanced_relay.sh")
 check "撤销失败走回滚" "yes" "$(printf '%s\n' "$unbind_rc" | grep -q '_txn_rollback' && echo yes || echo no)"
 
-check "事务恢复支持 landing 类型" "yes" \
-    "$(grep -q 'landing) required=(config tokens)' "$ROOT/advanced_relay.sh" && echo yes || echo no)"
+# landing 类型快照是新增分支，必须真跑一次恢复，而不是断言源码里有这行字。
+seed_vless
+jq -n '{"keep01":{"protocol":"vless","inbound_tag":"vless-443","user_name":"relay-keep01","created_at":"2024-01-01 00:00:00","scope":"user"}}' > "$RELAY_TOKEN_FILE"
+landing_dir=$(_txn_begin) || landing_dir=""
+check "landing 事务可开启" "yes" "$([ -n "$landing_dir" ] && echo yes || echo no)"
+_relay_scope_txn_snapshot "$landing_dir" >/dev/null 2>&1 || true
+jq 'del(.inbounds)' "$MAIN_CONFIG_FILE" > "$WORK/t.json" && mv "$WORK/t.json" "$MAIN_CONFIG_FILE"
+printf '{}\n' > "$RELAY_TOKEN_FILE"
+_txn_restore_state "$landing_dir" >/dev/null 2>&1; rc=$?
+check_rc "landing 快照恢复成功" 0 "$rc"
+check "恢复 config.json 的 inbound" "1" "$(jq -r '.inbounds | length' "$MAIN_CONFIG_FILE")"
+check "恢复 relay_tokens.json 台账" "1" "$(jq -r 'length' "$RELAY_TOKEN_FILE")"
+_txn_finish "$landing_dir" >/dev/null 2>&1 || true
 check "菜单提供撤销入口" "yes" \
     "$(grep -q '9) _relay_scope_revoke' "$ROOT/advanced_relay.sh" && echo yes || echo no)"
 check "删除链路提示回收凭据" "yes" \
