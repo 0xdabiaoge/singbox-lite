@@ -125,6 +125,18 @@
 - 交互仍留在调用方：Hysteria2 的 salamander 混淆与端口跳跃要先问、还要做 PF 与跳跃范围冲突检测，`_finalize_relay_setup` 问完后把结果作为参数传给渲染器；证书生成同理。
 - 顺带修掉两处：`_landing_config` 里的 `MAIN_CLASH_YAML` 原本硬编码 `/usr/local/etc/sing-box/clash.yaml`，与 `SINGBOX_DIR` 脱钩，改用 `RELAY_CLASH_YAML`；`use_auto_detect` 是只写不读的死变量，已删除。
 
+### 2.13 TLS 材料策略（`# --- TLS 材料策略 ---` 块）
+
+- 策略只有两个取值，按**证书实际来源**推导，而不是按场景拍一个常量：
+  - `strict`：证书能被系统 CA 链验出（伪装站 ACME / 用户自带公网证书）→ 生成的配置里**不写** `insecure` / `skip-cert-verify`，客户端真校验身份；
+  - `insecure`：自签或读不到证书 → 保留跳过校验，并向操作者说明原因与改法。
+- `_relay_tls_cert_trusted <证书>` 用 `openssl verify -CAfile <系统 CA> -untrusted <证书>` 判定。`-untrusted` 不能省：fullchain 里除叶证书以外的中间证书不会自动参与验证，漏掉它会把 ACME 证书误判成不可信、白退回 `insecure`。系统 CA 包按 `/etc/ssl/certs/ca-certificates.crt` → `/etc/pki/tls/certs/ca-bundle.crt` → `/etc/ssl/cert.pem` 顺序查找，找不到就判为不可信（保守方向）。
+- 落地侧：`_landing_config` 用节点自己的 `tls.certificate_path` 定策略，作为第 6 个参数传给 `_relay_render_landing_outbound`；5 个带 TLS 的落地渲染器用 `_relay_tls_insecure_json` 决定写完不写 `insecure: true`。Reality 与 Shadowsocks 不参与判定。
+- 入口侧：`_relay_entry_trusted_cert <SNI>` 先试伪装站证书（`_camouflage_tls_cert_for`，仅集成运行时可调用），再扫 `config.json` / `relay.json` 里同 `server_name` 且证书公网可信的 TLS 节点；命中就复用，复用后策略为 `strict`。都没命中才自签，且自签证书优先带 `subjectAltName`（`-addext`，openssl < 1.1.1 自动退化成不带 SAN 的旧行为）。
+- 入口侧两张表示从**同一份信封**取策略：`_relay_render_entry_inbound` 把 `tls_policy` 写进信封，分享链接据此决定带不带 `insecure=1` / `allow_insecure=1`、`pinSHA256` / `pcs`，Clash 节点据此决定带不带 `skip-cert-verify`。指纹只在 `insecure` 时写——可信证书本就不需要 pin，写死 pin 反而会在证书续期后失效。
+- 复用证书只读不写：`entry_cert` / `entry_key` 与自签目标路径 `cert_path` / `key_path` 分开，失败清理与事务快照仍只操作自签目标，不会删掉伪装站或别的节点的证书。落地侧节点删除时 `singbox.sh` 的 `_safe_remove_main_credential` 会按引用扫描 `config.json` 与 `relay.json`，被复用的证书不会被提前删掉。
+- 未覆盖：策略只描述"证书能不能验"，不替代连通性自检（P0-1）；QUIC 系（Hysteria2 / TUIC / AnyTLS）无法用 `openssl s_client` 探测，入口侧判定只依赖本地证书文件。
+
 ## 3. 为何目前这样是成立的
 
 1. **落地侧不被迫改主流程**：Token 仍是"客户端配置 + 凭据"的打包，落地侧的增删改逻辑不为中转单独开口子；P0-2 只在生成 Token 时追加一个专属用户（见 2.7），一台机器可以只当落地、只当中转或兼任。
@@ -165,10 +177,12 @@
 - 方案：按 `_relay_render_*` 抽渲染器——落地侧一种协议一个函数，入口侧分「inbound + 分享链接」与「Clash proxy」两组，两者用同一个信封传递凭据；共用的 clash 回查与 SNI 兜底各留一个函数。详见 2.12。
 - 验收：`tests/test_relay_scope.sh` 断言 6 种落地 outbound 的关键字段、5 种入口的 inbound/链接/Clash 三者凭据一致、SNI 与 WS Host 的 clash 回退、未知协议返回非零；两处调用点不再出现逐协议的 `select(.port ==` 与 `vless://` 拼接。
 
-### P2-2 中转入口与落地侧 TLS 材料策略不一致
+### P2-2 中转入口与落地侧 TLS 材料策略不一致（已完成）
 
-- 现状：入口侧（Hysteria2/TUIC/AnyTLS）一律自签证书，客户端只能 `skip-cert-verify`/`insecure`/pin；落地侧的真证书同样被写成 `insecure: true`。而 HTTPS 代理导入已有"探测证书 → 严格校验 → 仅当用户明确同意才跳过"的完整实现（`_https_proxy_fetch_cert` / `_review_https_proxy_tls` / `_cert_sha256_hex`）。
-- 方案：把同一策略扩展到这两种场景；同机兼作伪装站时优先复用 ACME 证书，并按证书来源推导 `insecure`/`pinSHA256`。
+- 现状（改造前）：入口侧（Hysteria2/TUIC/AnyTLS）一律自签证书，且证书只有 CN 没有 SAN，客户端只能 `skip-cert-verify`/`insecure`/pin；落地侧的真证书同样被写成 `insecure: true`——即使证书是公网可信的伪装站 ACME 证书。而 HTTPS 代理导入早已有"探测证书 → 严格校验 → 仅当用户明确同意才跳过"的完整实现（`_https_proxy_fetch_cert` / `_review_https_proxy_tls` / `_cert_sha256_hex`）。
+- 方案：新增 `# --- TLS 材料策略 ---` 块，把"证书能不能被系统 CA 验出"变成唯一的判定依据（`strict` / `insecure` 两个取值）。落地侧按节点自身证书定策略后传给渲染器；入口侧先复用本机公网可信证书（伪装站 ACME 优先，其次同 SNI 的 TLS 节点），没有才自签并给证书加 SAN；入口的分享链接与 Clash 节点从同一份信封取策略，只有 `insecure` 时才写跳过校验与指纹。详见 2.13。
+- 验收：`tests/test_relay_scope.sh` 断言自签证书判为 `insecure`、可信证书判为 `strict`；5 个落地渲染器在 `strict` 下不写 `insecure`、在 `insecure` 下写回 `insecure: true`，缺省参数仍按 `insecure` 兼容旧调用；入口链接/Clash 在两种策略下的参数与 `skip-cert-verify` 差异；`_relay_entry_trusted_cert` 的伪装站优先与配置回查两条路径。
+- 未覆盖：复用证书后若用户手工删除该证书文件，入口会启动失败并靠事务回滚恢复；策略不替代连通性自检。
 
 ### P2-3 UDP 兼容矩阵（已完成）
 
@@ -190,7 +204,7 @@
 | 2 | P1-2 生成路径测试 | `tests/test_relay_chain.sh`、CI 列表 | 本地 + CI | 已完成（自检路径） |
 | 3 | P0-2 凭据作用域化 | 落地侧 inbound 多用户、Token 增加 `token_id`、`relay_tokens.json` 台账与 `[9]` 撤销 | `tests/test_relay_scope.sh`、版本一致性断言 | 已完成（v25 / v127） |
 | 4 | P1-1 多跳枚举 | `_landing_config` 参数化配置来源 | 双来源枚举 + 生成 Token 的 dry-run | 已完成（v29 / v131） |
-| 5 | P2/P3 技术债 | 渲染器、TLS 策略、UDP 矩阵、Token 格式 | 各自独立测试 | 部分完成：P2-1、P2-3、P3-1（v31 / v133）；P2-2 待排期 |
+| 5 | P2/P3 技术债 | 渲染器、TLS 策略、UDP 矩阵、Token 格式 | 各自独立测试 | 已完成：P2-1、P2-3、P3-1（v31 / v133）、P2-2（v32 / v134） |
 
 ## 6. 已评估但不采用的替代架构
 

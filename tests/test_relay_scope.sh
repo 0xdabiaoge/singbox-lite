@@ -8,7 +8,8 @@
 #         生成流程结构：专属凭据先于 Token 加密；landing 快照把两份文件一起恢复。
 #         多跳：落地节点来源枚举 main|relay，凭据写回对应配置并随快照恢复；
 #         Token 格式：ENC3 头部带迭代数与明文摘要，解不出来时能分因（format/corrupt/passphrase/no-pass）；
-#         UDP 矩阵：入口 UDP × 落地是否支持 UDP 的组合告警。
+#         UDP 矩阵：入口 UDP × 落地是否支持 UDP 的组合告警；
+#         TLS 材料策略：按证书能否被系统 CA 验出决定要不要跳过校验，入口侧优先复用可信证书。
 # 依赖: bash、jq、sed、grep、awk、mktemp、od
 # 用法: bash tests/test_relay_scope.sh
 set -uo pipefail
@@ -529,9 +530,14 @@ check "选择入口后调用矩阵" "yes" \
 echo '== 协议渲染器 =='
 awk '/^# --- 协议渲染器 ---$/,/^# --- 协议渲染器结束 ---$/' "$ROOT/advanced_relay.sh" > "$WORK/renderers.sh"
 [ -s "$WORK/renderers.sh" ] || { echo "抽取协议渲染器块失败" >&2; exit 1; }
+# 渲染器用 TLS 策略决定写不写 insecure，策略块必须一起加载。
+awk '/^# --- TLS 材料策略 ---$/,/^# --- TLS 材料策略结束 ---$/' "$ROOT/advanced_relay.sh" > "$WORK/tls.sh"
+[ -s "$WORK/tls.sh" ] || { echo "抽取 TLS 材料策略块失败" >&2; exit 1; }
 load advanced_relay.sh _url_encode
 # 指纹只验证「被写进链接」，不依赖 openssl 与真实证书。
 _cert_sha256_hex() { printf '%s' 'feedface'; }
+# shellcheck disable=SC1090
+. "$WORK/tls.sh"
 # shellcheck disable=SC1090
 . "$WORK/renderers.sh"
 # 渲染器把 WS 的 path（形如 /ray）原样交给 jq；MSYS 会把这种以 / 开头的参数
@@ -685,6 +691,100 @@ check "入口侧改调渲染器" "yes" \
     "$(printf '%s\n' "$finalize_src" | grep -q '_relay_render_entry_inbound' && echo yes || echo no)"
 check "入口侧不再逐协议拼分享链接" "0" \
     "$(printf '%s\n' "$finalize_src" | grep -c 'vless://' || true)"
+
+# --- 12. TLS 材料策略 ------------------------------------------------------
+# 客户端要不要跳过证书校验，取决于证书本身能不能被系统 CA 验出，而不是场景常量。
+echo '== TLS 材料策略 =='
+# 第 11 节已经抽好了 tls.sh；这里重新载入一次真实实现，让下面的替身只在本节生效。
+# shellcheck disable=SC1090
+. "$WORK/tls.sh"
+
+# 系统 CA 库路径各发行版不同；用替身控制判定结论，测试不依赖本机 CA。
+_relay_tls_cert_trusted() { [ "${1:-}" = "$WORK/trusted.pem" ]; }
+check "无可信证书时判为 insecure" "insecure" "$(_relay_tls_policy_for_cert "$WORK/absent.pem")"
+check "可信证书判为 strict" "strict" "$(_relay_tls_policy_for_cert "$WORK/trusted.pem")"
+check "空证书路径判为 insecure" "insecure" "$(_relay_tls_policy_for_cert "")"
+check "strict 转 jq 布尔" "false" "$(_relay_tls_insecure_json strict)"
+check "insecure 转 jq 布尔" "true" "$(_relay_tls_insecure_json insecure)"
+check "未知策略按 insecure 处理" "true" "$(_relay_tls_insecure_json bogus)"
+
+# 自签证书走真实 openssl 判定：验不出就必须落到 insecure。
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=www.example.com" \
+    -addext "subjectAltName=DNS:www.example.com" \
+    -keyout "$WORK/self.key" -out "$WORK/self.pem" >/dev/null 2>&1
+# 上面覆盖了 _relay_tls_cert_trusted，这里重新 source 一份真实实现再判定。
+check "自签证书判为 insecure" "insecure" \
+    "$( ( . "$WORK/tls.sh"; _relay_tls_policy_for_cert "$WORK/self.pem" ) )"
+
+# 落地侧：同一节点在两种策略下只差一个 insecure 键。
+out=$(_relay_render_landing_outbound "$node_ws" "192.0.2.10" 8443 main "" strict)
+check "strict 时 VLESS TLS 不写 insecure" "null" "$(printf '%s' "$out" | jq -r '.tls.insecure')"
+check "strict 时仍保留 SNI" "www.example.com" "$(printf '%s' "$out" | jq -r '.tls.server_name')"
+check "缺省策略沿用 insecure" "true" \
+    "$(_relay_render_landing_outbound "$node_ws" "192.0.2.10" 8443 | jq -r '.tls.insecure')"
+check "strict 时 Trojan 不写 insecure" "null" \
+    "$(_relay_render_landing_outbound "$node_trojan" "192.0.2.10" 9443 main "" strict | jq -r '.tls.insecure')"
+check "strict 时 Hysteria2 不写 insecure" "null" \
+    "$(_relay_render_landing_outbound "$node_hy2" "192.0.2.10" 5000 main "" strict | jq -r '.tls.insecure')"
+check "strict 时 TUIC 不写 insecure" "null" \
+    "$(_relay_render_landing_outbound "$node_tuic" "192.0.2.10" 6000 main "" strict | jq -r '.tls.insecure')"
+check "strict 时 AnyTLS 不写 insecure" "null" \
+    "$(_relay_render_landing_outbound "$node_anytls" "192.0.2.10" 7000 main "" strict | jq -r '.tls.insecure')"
+check "insecure 策略写回 true" "true" \
+    "$(_relay_render_landing_outbound "$node_tuic" "192.0.2.10" 6000 main "" insecure | jq -r '.tls.insecure')"
+check "insecure 策略写回 Trojan TLS" "true" \
+    "$(_relay_render_landing_outbound "$node_trojan" "192.0.2.10" 9443 main "" insecure | jq -r '.tls.insecure')"
+
+# 入口侧：链接与 Clash 节点从同一份信封取策略，只有 insecure 才写跳过校验与指纹。
+env_hy2_strict=$(_relay_render_entry_inbound hysteria2 hy2-in-24000 24000 www.example.com \
+    "$WORK/self.pem" "$WORK/self.key" 192.0.2.10 relay-node "" "" strict)
+check "信封记下 TLS 策略" "strict" "$(printf '%s' "$env_hy2_strict" | jq -r '.tls_policy')"
+check "strict 链接不带 insecure" "no" \
+    "$(printf '%s' "$env_hy2_strict" | jq -r '.link' | grep -q 'insecure' && echo yes || echo no)"
+check "strict 链接不带指纹" "no" \
+    "$(printf '%s' "$env_hy2_strict" | jq -r '.link' | grep -q 'pinSHA256' && echo yes || echo no)"
+check "strict Clash 节点不跳过校验" "null" \
+    "$(_relay_render_entry_proxy hysteria2 "$env_hy2_strict" 192.0.2.10 relay-node | jq -r '."skip-cert-verify"')"
+check "insecure Clash 节点跳过校验" "true" \
+    "$(_relay_render_entry_proxy hysteria2 "$env_hy2" 192.0.2.10 relay-node | jq -r '."skip-cert-verify"')"
+
+env_tuic_strict=$(_relay_render_entry_inbound tuic tuic-in-24100 24100 www.example.com \
+    "$WORK/self.pem" "$WORK/self.key" 192.0.2.10 relay-node "" "" strict)
+check "TUIC strict 链接不带 allow_insecure" "no" \
+    "$(printf '%s' "$env_tuic_strict" | jq -r '.link' | grep -q 'allow_insecure' && echo yes || echo no)"
+check "TUIC strict Clash 节点不跳过校验" "null" \
+    "$(_relay_render_entry_proxy tuic "$env_tuic_strict" 192.0.2.10 relay-node | jq -r '."skip-cert-verify"')"
+
+env_anytls_strict=$(_relay_render_entry_inbound anytls anytls-in-24200 24200 www.example.com \
+    "$WORK/self.pem" "$WORK/self.key" 192.0.2.10 relay-node "" "" strict)
+check "AnyTLS strict 链接不带 insecure 与指纹" "no" \
+    "$(printf '%s' "$env_anytls_strict" | jq -r '.link' | grep -Eq 'insecure|pcs=' && echo yes || echo no)"
+check "AnyTLS strict Clash 节点不跳过校验" "null" \
+    "$(_relay_render_entry_proxy anytls "$env_anytls_strict" 192.0.2.10 relay-node | jq -r '."skip-cert-verify"')"
+
+# 入口证书复用：伪装站证书优先，其次配置里同 SNI 的可信证书。
+_relay_tls_cert_matches_name() { [ "${2:-}" = "www.example.com" ]; }
+_camouflage_tls_cert_for() { printf '%s\t%s\n' "$WORK/trusted.pem" "$WORK/camouflage.key"; }
+: > "$WORK/camouflage.key"
+check "优先复用伪装站证书" "$WORK/trusted.pem" \
+    "$(_relay_entry_trusted_cert www.example.com | cut -f1)"
+check "同时返回配套私钥" "$WORK/camouflage.key" \
+    "$(_relay_entry_trusted_cert www.example.com | cut -f2)"
+
+unset -f _camouflage_tls_cert_for
+: > "$WORK/node.key"
+jq -n --arg cert "$WORK/trusted.pem" --arg key "$WORK/node.key" '{
+    inbounds:[{tag:"vless-ws-in-30001",type:"vless",
+        tls:{enabled:true,server_name:"www.example.com",certificate_path:$cert,key_path:$key}}]
+}' > "$MAIN_CONFIG_FILE"
+check "伪装站无证书时回落到配置回查" "$WORK/trusted.pem" \
+    "$(_relay_entry_trusted_cert www.example.com | cut -f1)"
+check "SNI 不匹配时不复用" "" "$(_relay_entry_trusted_cert no-such.example.org)"
+
+check "落地机按证书定策略" "yes" \
+    "$(printf '%s\n' "$landing" | grep -q '_relay_tls_policy_for_cert' && echo yes || echo no)"
+check "入口侧复用可信证书" "yes" \
+    "$(printf '%s\n' "$finalize_src" | grep -q '_relay_entry_trusted_cert' && echo yes || echo no)"
 printf '\n'
 if [ "$fail" -eq 0 ]; then
     echo "全部通过"
