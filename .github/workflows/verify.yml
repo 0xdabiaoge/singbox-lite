@@ -33,7 +33,7 @@ jobs:
       - name: Bash 语法检查
         run: |
           set -euo pipefail
-          for f in singbox.sh advanced_relay.sh parser.sh xray_manager.sh tests/test_node_naming.sh tests/test_batch_sni.sh tests/test_caddy_camouflage.sh tests/test_main_regressions.sh tests/test_argo_watchdog.sh tests/test_warp_outbound.sh tests/test_ntp_probe.sh tests/test_multi_ip.sh; do
+          for f in singbox.sh advanced_relay.sh parser.sh xray_manager.sh tests/test_node_naming.sh tests/test_batch_sni.sh tests/test_caddy_camouflage.sh tests/test_main_regressions.sh tests/test_argo_watchdog.sh tests/test_warp_outbound.sh tests/test_ntp_probe.sh tests/test_multi_ip.sh tests/test_relay_chain.sh; do
             bash -n "$f"
             echo "bash -n $f ok"
           done
@@ -61,3 +61,6 @@ jobs:
 
       - name: 多 IP 连接地址测试
         run: bash tests/test_multi_ip.sh
+
+      - name: 中转链路自检测试
+        run: bash tests/test_relay_chain.sh
