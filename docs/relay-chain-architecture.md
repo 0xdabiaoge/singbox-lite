@@ -1,6 +1,6 @@
 # 中转链路实现说明与改进路线
 
-> 范围：`advanced_relay.sh`（主菜单 `[18]` 进阶转发），对应脚本版本 v22。
+> 范围：`advanced_relay.sh`（主菜单 `[18]` 进阶转发），对应脚本版本 v23（P0-1 落地后）。
 > 行号基准：`origin/main` @ `82c9413`；行号会随改动漂移，检索时以**函数名 + `# ---` 锚点**为准。
 > 本文是实现与设计记录，用于改造评审；面向用户的操作说明见 README 的「落地与中转」「端口转发」。
 
@@ -80,11 +80,11 @@
 
 ## 4. 改进项
 
-### P0-1 生成后缺乏端到端自检
+### P0-1 生成后缺乏端到端自检（已完成）
 
 - 现状：创建链路只做到"配置能通过 `sing-box check` + 服务重启成功"，不验证"中转机能否真的穿过落地"。WARP 出口已有同类先例（`_warp_selfcheck`：临时配置 + 环回 socks 入口 + 探测端点 + 失败回滚），中转链路没有。
 - 影响：落地端口未放行、SNI/公钥不匹配、落地协议不支持 UDP、跳跃范围被防火墙拦截等最常见的失败，都要用户事后自己排查；而事务机制本可以在生成现场整笔回滚。
-- 方案：新增 `_relay_selfcheck`（`# --- 中转链路自检 ---` 块）——从 `relay.json` 按 tag 取出刚写入的落地 outbound，生成一份**只含该 outbound、无 direct 兜底**的临时配置（环回 socks 入口 + `route.final` 指向该 tag），短暂拉起独立核心，经 socks 探一次固定端点；失败则回滚并重启回原状态。提供 `SINGBOXLITE_RELAY_PROBE=0` 关闭开关。
+- 方案：新增 `_relay_selfcheck`（`# --- 中转链路自检 ---` 块）——从 `relay.json` 按 tag 取出刚写入的落地 outbound，生成一份**只含该 outbound、无 direct 兜底**的临时配置（环回 socks 入口 + `route.final` 指向该 tag），短暂拉起独立核心，经 socks 探一次固定端点；失败则回滚并重启回原状态。提供 `SINGBOXLITE_RELAY_PROBE=0` 关闭开关。判定条件是探测请求返回任意合法 HTTP 状态码（`000` 视为失败），不依赖响应正文；默认 2 次尝试、每次 6 秒超时。
 - 验收：成功路径返回 0 且不残留子进程/临时目录；失败路径返回非 0、事务回滚、服务重启回原配置；`relay.json` 中不存在该 outbound 时立即失败且不启动核心。
 
 ### P0-2 Token 是落地全权凭据且不可吊销
@@ -99,10 +99,10 @@
 - 现状：`_landing_config` 只枚举 `config.json` 的 inbounds，而中转入口写在 `relay.json`，因此 A（入口）→ B（中转）→ C（落地）无法从菜单生成 B 段的 Token。
 - 方案（最小）：把落地节点选择参数化为"来源 `main|relay`"，两份 inbounds 都列出并标注来源；根治方案见第 5 节的声明式拓扑。
 
-### P1-2 链路生成路径零测试覆盖
+### P1-2 链路生成路径零测试覆盖（自检路径已覆盖）
 
 - 现状：`tests/` 覆盖了事务、端口转发、删除、改端口、WARP、Caddy、核心更新，但 `_landing_config` / `_finalize_relay_setup` / `_relay_config` 与新增自检均无自动化覆盖——这是全仓最复杂的生成路径。
-- 方案：以替身 `sing-box`/`curl` 驱动自检，断言探针配置结构（入口仅环回 socks、outbound 唯一且为该落地 tag、`route.final` 指向它、无 `direct` 兜底）、成功/失败/关闭开关三条路径，以及 `_finalize_relay_setup` 中"自检先于提交"的结构约束。
+- 方案：以替身 `sing-box`/`curl` 驱动自检，断言探针配置结构（入口仅环回 socks、outbound 唯一且为该落地 tag、`route.final` 指向它、无 `direct` 兜底）、成功/失败/关闭开关三条路径，以及 `_finalize_relay_setup` 中"自检先于提交"的结构约束。已落地为 `tests/test_relay_chain.sh` 并接入 CI；`_landing_config` / `_relay_config` 的交互流程仍未覆盖。
 
 ### P2-1 协议模型未模板化
 
@@ -126,13 +126,13 @@
 
 ## 5. 落地顺序与分批
 
-| 批次 | 内容 | 涉及 | 验证 |
-| --- | --- | --- | --- |
-| 1 | P0-1 自检 + 失败回滚 | `advanced_relay.sh` 新增 `# --- 中转链路自检 ---` 块，`_finalize_relay_setup` 调用点 | `bash -n`、新增 `tests/test_relay_chain.sh`、现有测试全绿 |
-| 2 | P1-2 生成路径测试 | `tests/test_relay_chain.sh`、CI 列表 | 本地 + CI |
-| 3 | P0-2 凭据作用域化 | 落地侧 inbound 多用户、Token 增加 `token_id`、删除链路撤销 | 需先确认落地侧结构，再单独评审 |
-| 4 | P1-1 多跳枚举 | `_landing_config` 参数化配置来源 | 双来源枚举 + 生成 Token 的 dry-run |
-| 5 | P2/P3 技术债 | 渲染器、TLS 策略、UDP 矩阵、Token 格式 | 各自独立测试 |
+| 批次 | 内容 | 涉及 | 验证 | 状态 |
+| --- | --- | --- | --- | --- |
+| 1 | P0-1 自检 + 失败回滚 | `advanced_relay.sh` 新增 `# --- 中转链路自检 ---` 块，`_finalize_relay_setup` 调用点 | `bash -n`、新增 `tests/test_relay_chain.sh`、现有测试全绿 | 已完成（v23 / v124） |
+| 2 | P1-2 生成路径测试 | `tests/test_relay_chain.sh`、CI 列表 | 本地 + CI | 已完成（自检路径） |
+| 3 | P0-2 凭据作用域化 | 落地侧 inbound 多用户、Token 增加 `token_id`、删除链路撤销 | 需先确认落地侧结构，再单独评审 | 待评审 |
+| 4 | P1-1 多跳枚举 | `_landing_config` 参数化配置来源 | 双来源枚举 + 生成 Token 的 dry-run | 待排期 |
+| 5 | P2/P3 技术债 | 渲染器、TLS 策略、UDP 矩阵、Token 格式 | 各自独立测试 | 待排期 |
 
 ## 6. 已评估但不采用的替代架构
 
@@ -147,4 +147,5 @@
 
 - 本文结论来自对 `advanced_relay.sh`、`singbox.sh` 启动与校验路径、`tests/` 的静态阅读，**未在 Linux 实机运行**（开发机为 Windows + Git Bash）；因此所有"失败/回滚"描述是代码路径判断，不是实测结果。
 - 自检只覆盖"中转机 → 落地机"一跳：入口侧（客户端 → 中转机）的可用性需要真实客户端与公网路径，无法在本机环回自测；这一层继续由分享链接的客户端验收。
+- 自检使用的探测端点是公开可用的 trace 端点，落地出口若被封禁该域名会出现"链路可用但自检失败"的误判；`RELAY_PROBE_URL` 可替换端点，`SINGBOXLITE_RELAY_PROBE=0` 可关闭自检（此时行为回退到本批次之前）。
 - `tests/test_runtime_transactions.sh` 与 `tests/test_caddy_deploy_transaction.sh` 当前不在 CI 列表中，其覆盖的写入路径在 CI 上不构成门禁。
