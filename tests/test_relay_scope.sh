@@ -6,6 +6,7 @@
 #         撤销只摘除专属用户，且拒绝把节点用户清空；
 #         Token 信封与旧版裸 outbound 双向兼容；
 #         生成流程结构：专属凭据先于 Token 加密；landing 快照把两份文件一起恢复。
+#         多跳：落地节点来源枚举 main|relay，凭据写回对应配置并随快照恢复。
 # 依赖: bash、jq、sed、grep、awk、mktemp、od
 # 用法: bash tests/test_relay_scope.sh
 set -uo pipefail
@@ -384,6 +385,64 @@ out=$(_finalize_relay_setup "$good_out" 2>&1)
 # 只传 outbound 就能报出落地三元组，说明 dest_* 确实由函数自己派生。
 check "三元组由 outbound 自身派生" "yes" \
     "$(printf '%s' "$out" | grep -q '已解析落地节点: vless -> 192.0.2.10:443' && echo yes || echo no)"
+
+# --- 9. 多跳：落地节点来源枚举 -------------------------------------------
+echo '== 多跳落地来源 =='
+cand_fn=$(sed -n '/^_landing_inbound_candidates() {/,/^}$/p' "$ROOT/advanced_relay.sh")
+src_fn=$(sed -n '/^_landing_inbound_source() {/,/^}$/p' "$ROOT/advanced_relay.sh")
+link_fn=$(sed -n '/^_landing_reality_link_params() {/,/^}$/p' "$ROOT/advanced_relay.sh")
+[ -n "$cand_fn" ] && [ -n "$src_fn" ] && [ -n "$link_fn" ] || { echo "抽取多跳来源函数失败" >&2; exit 1; }
+eval "$cand_fn"
+eval "$src_fn"
+eval "$link_fn"
+
+seed_vless
+jq -n '{inbounds: [{type: "vless", tag: "vless-reality-in-20000", listen: "::", listen_port: 20000,
+        users: [{name: "default", uuid: "33333333-2222-1111-0000-999999999999", flow: "xtls-rprx-vision"}],
+        tls: {enabled: true, server_name: "www.example.com", reality: {enabled: true, private_key: "k", short_id: ["ab"]}}}],
+    outbounds: [{type: "direct", tag: "direct"}], route: {rules: []}}' > "$RELAY_CONFIG_FILE"
+check "枚举同时列出主配置与中转入口" "2" "$(_landing_inbound_candidates | wc -l | tr -d ' ')"
+check "枚举含中转入口 tag" "yes" \
+    "$(_landing_inbound_candidates | grep -q 'vless-reality-in-20000' && echo yes || echo no)"
+check "主配置节点来源为 main" "main" "$(_landing_inbound_source "vless-443")"
+check "中转入口来源为 relay" "relay" "$(_landing_inbound_source "vless-reality-in-20000")"
+
+jq -n '{"vless-reality-in-20000": {link: "vless://33333333-2222-1111-0000-999999999999@192.0.2.10:20000?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.example.com&fp=chrome&pbk=EXAMPLEPUBLICKEY&sid=ab&type=tcp#relay", node_name: "测试中转入口"}}' \
+    > "$RELAY_AUX_DIR/relay_links.json"
+check "从分享链接回查公钥" "EXAMPLEPUBLICKEY" "$(_landing_reality_link_params "vless-reality-in-20000" | cut -f1)"
+check "从分享链接回查 shortId" "ab" "$(_landing_reality_link_params "vless-reality-in-20000" | cut -f2)"
+check "无链接时不返回公钥" "" "$(_landing_reality_link_params "vless-443")"
+
+# 兼任中转时落地节点就在 relay.json 里，凭据必须写回同一份文件。
+relay_node=$(jq -c '.inbounds[0]' "$RELAY_CONFIG_FILE")
+relay_user=$(_relay_scope_user_json "$relay_node" "relay-hop01" "$STUB_UUID" "")
+rm -f "$RELAY_TOKEN_FILE"
+_relay_scope_bind "$relay_node" "vless-reality-in-20000" "$relay_user" "hop01" relay >>"$WORK/errors" 2>&1; rc=$?
+check_rc "中转入口绑定专属凭据成功" 0 "$rc"
+check "专属凭据写进 relay.json" "2" "$(jq -r '.inbounds[0].users | length' "$RELAY_CONFIG_FILE")"
+check "主配置未被写入" "1" "$(inbound_users_len)"
+check "台账记录来源为 relay" "relay" "$(jq -r '."hop01".config' "$RELAY_TOKEN_FILE")"
+check "台账按来源判定在册" "active" "$(_relay_scope_ledger_rows | awk -F'\t' '{print $6}')"
+
+_relay_scope_unbind "hop01" >>"$WORK/errors" 2>&1; rc=$?
+check_rc "撤销中转入口凭据成功" 0 "$rc"
+check "撤销后 relay.json 只剩原用户" "1" "$(jq -r '.inbounds[0].users | length' "$RELAY_CONFIG_FILE")"
+
+# landing-relay 快照必须能真恢复 relay.json，而不是只在源码里出现一行类型名。
+rm -rf "$SINGBOX_DIR/.transactions"
+RELAY_TX_ACTIVE=""
+RELAY_TX_BLOCKED=0
+relay_dir=$(_txn_begin) || relay_dir=""
+check "landing-relay 事务可开启" "yes" "$([ -n "$relay_dir" ] && echo yes || echo no)"
+_relay_scope_txn_snapshot "$relay_dir" relay >/dev/null 2>&1 || true
+jq 'del(.inbounds)' "$RELAY_CONFIG_FILE" > "$WORK/t.json" && mv "$WORK/t.json" "$RELAY_CONFIG_FILE"
+_txn_restore_state "$relay_dir" >/dev/null 2>&1; rc=$?
+check_rc "landing-relay 快照恢复成功" 0 "$rc"
+check "恢复 relay.json 的 inbound" "1" "$(jq -r '.inbounds | length' "$RELAY_CONFIG_FILE")"
+_txn_finish "$relay_dir" >/dev/null 2>&1 || true
+
+check "生成 Token 时把来源传给绑定" "yes" \
+    "$(printf '%s\n' "$landing" | grep -q '_relay_scope_bind "\$selected_node" "\$tag" "\$scope_user_json" "\$token_id" "\$node_source"' && echo yes || echo no)"
 
 printf '\n'
 if [ "$fail" -eq 0 ]; then
