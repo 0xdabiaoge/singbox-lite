@@ -2,7 +2,7 @@
 
 一套面向 Linux 服务器的 sing-box + Xray 双核心管理脚本，提供节点创建、服务管理、落地/中转、第三方节点导入、端口转发、Argo 隧道和 Clash/Mihomo 配置输出。
 
-当前文档按以下脚本版本整理：`singbox.sh v127`、`advanced_relay.sh v25`、`xray_manager.sh v3.1.5`。
+当前文档按以下脚本版本整理：`singbox.sh v128`、`advanced_relay.sh v26`、`xray_manager.sh v3.1.5`。
 
 > 脚本需要 root 权限。请仅在拥有管理权或明确授权的服务器和网络中使用。
 
@@ -673,3 +673,12 @@ Xray 与 sing-box 使用独立的服务和 JSON 配置，但共享 `/usr/local/e
 - `tests/test_relay_scope.sh` 增加 `landing` 快照的真实恢复断言，替换掉「源码里有没有这行字」的检查。
 - 文档同步：`docs/relay-chain-architecture.md` 的版本号、台账文件名（`relay_tokens.json`）、撤销方式（落地机 `[9]` 手动，非删除链路时自动）与批次表状态；README v125 条目补充「自检只经 TCP CONNECT，不覆盖 UDP-only 落地」。
 - `advanced_relay.sh` 菜单版本 v25，`singbox.sh` v127。
+
+### v128：探针自检抽出公共运行器
+
+- 中转链路自检与 WARP 出口自检原本是两份近乎逐行相同的实现（临时配置 → 取空闲端口 → `sing-box check` → 拉独立核心 → 轮询探测 → 清理），现抽出 `_probe_run` 运行器与 `_probe_cleanup`：运行器负责生命周期与清理，两侧只保留「造探针配置」与「判定一次探测结果」两个函数。生命周期逻辑由两处收敛为一处（净行数基本持平，收益是改一次即可同时作用于两条自检）。
+- 清理入口从三个（`_relay_probe_cleanup` 实际清 WARP、`_relay_chain_probe_cleanup` 实际清中转，命名与用途相反）收敛为一个 `_probe_cleanup`，`_relay_exit` 只调用一次，消除误调用可能。
+- `RELAY_PROBE_*` / `WARP_PROBE_*` / `PROBE_*` 与 `RELAY_TOKEN_FILE` 上移到脚本顶部的全局变量段集中声明，不再散落在功能块里、也不再依赖千行之后的定义顺序。
+- 行为与提示语保持原样，仅把「找不到可执行核心」「无法取得空闲探测端口」这类前置失败统一按 `<名称>失败：…` 前缀输出；`SINGBOXLITE_RELAY_PROBE=0`、`RELAY_PROBE_URL`、`RELAY_PROBE_TRIES` 等开关与默认值不变。
+- `tests/test_relay_chain.sh` 与 `tests/test_warp_outbound.sh` 同步抽取运行器块，并改用 `PROBE_DIR` / `PROBE_PID` 断言清理结果。
+- `advanced_relay.sh` 菜单版本 v26，`singbox.sh` v128。

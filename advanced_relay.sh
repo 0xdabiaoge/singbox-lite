@@ -55,6 +55,8 @@ MAIN_METADATA_FILE="${SINGBOX_DIR}/metadata.json"
 RELAY_AUX_DIR="${SINGBOX_DIR}"
 RELAY_CLASH_YAML="${RELAY_AUX_DIR}/clash.yaml"
 RELAY_CONFIG_FILE="${RELAY_AUX_DIR}/relay.json"
+# 落地侧凭据台账（[9] 撤销用），随 config.json 一起进 landing 事务快照。
+RELAY_TOKEN_FILE="${RELAY_AUX_DIR}/relay_tokens.json"
 STATE_LOCK_FILE="${SINGBOX_DIR}/.singboxlite.lock"
 RUN_DIR="/run/singboxlite"
 SINGBOX_PID_FILE="${RUN_DIR}/sing-box.pid"
@@ -63,6 +65,20 @@ STATE_LOCK_OWNED="false"
 RELAY_TX_ACTIVE=""
 RELAY_TX_BLOCKED=0
 RELAY_TX_RECOVERING=0
+
+# 探针（自检）状态与默认值：中转链路自检与 WARP 出口自检共用同一个运行器。
+# 一次只允许一个探针在跑，退出收尾靠这几个变量定位残留进程与目录。
+PROBE_DIR=""
+PROBE_PID=""
+PROBE_PAYLOAD=""
+PROBE_MSG=""
+PROBE_FAIL_MSG=""
+RELAY_PROBE_URL="${RELAY_PROBE_URL:-https://www.cloudflare.com/cdn-cgi/trace}"
+RELAY_PROBE_TRIES="${RELAY_PROBE_TRIES:-2}"
+RELAY_PROBE_MAX_TIME="${RELAY_PROBE_MAX_TIME:-6}"
+WARP_PROBE_TRIES="${WARP_PROBE_TRIES:-12}"
+WARP_PROBE_MAX_TIME="${WARP_PROBE_MAX_TIME:-4}"
+WARP_PROBE_VERBOSE=""
 
 _valid_port() {
     [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
@@ -850,8 +866,8 @@ _relay_exit() {
     local rc="${1:-0}"
     trap - EXIT
     trap '' INT TERM
-    _relay_probe_cleanup || rc=1
-    _relay_chain_probe_cleanup || rc=1
+    # 探针运行器只有一个清理入口，避免 WARP 与中转各自维护一份。
+    _probe_cleanup || rc=1
     if [ -n "${RELAY_TX_ACTIVE:-}" ] && [ "${RELAY_TX_BLOCKED:-0}" = 0 ]; then
         [ "$rc" -ne 0 ] || rc=1
         if [ -f "$RELAY_TX_ACTIVE/complete" ]; then
@@ -864,20 +880,6 @@ _relay_exit() {
     fi
     _state_lock_release
     exit "$rc"
-}
-
-_relay_probe_cleanup() {
-    local pid="${WARP_PROBE_PID:-}" dir="${WARP_PROBE_DIR:-}"
-    if [[ "$pid" =~ ^[0-9]+$ ]]; then
-        kill "$pid" 2>/dev/null || true
-        wait "$pid" 2>/dev/null || true
-    fi
-    WARP_PROBE_PID=""
-    if [ -n "$dir" ]; then
-        rm -f -- "$dir/probe.json" "$dir/probe.err" "$dir/trace.out" &&
-            rmdir -- "$dir" || return 1
-    fi
-    WARP_PROBE_DIR=""
 }
 
 _relay_recover_pending() {
@@ -933,30 +935,114 @@ _restart_checked() {
     fi
 }
 
-# --- 中转链路自检 ---
-# 自检只回答一个问题：这台中转机拿着刚写入的落地 outbound，能不能真的穿过落地。
-# 入口侧（客户端 → 本机）需要真实公网路径，本机环回无法代替，因此不在自检范围内。
-RELAY_PROBE_DIR=""
-RELAY_PROBE_PID=""
-RELAY_PROBE_URL="${RELAY_PROBE_URL:-https://www.cloudflare.com/cdn-cgi/trace}"
+# --- 探针运行器 ---
+# 自检的公共骨架：临时配置 + 独立核心 + 轮询探测 + 清理。
+# 配置体与判定条件由调用方以函数名传入，WARP 出口与中转链路不再各写一份实现。
+# 造配置函数签名: fn <配置文件> <端口> <载荷>；判定函数签名: fn <端口>。
+# 判定函数返回 0 表示通过，并用 PROBE_MSG / PROBE_FAIL_MSG 回传说明。
 
-_relay_chain_probe_cleanup() {
-    local pid="${RELAY_PROBE_PID:-}" dir="${RELAY_PROBE_DIR:-}"
+_probe_cleanup() {
+    local pid="${PROBE_PID:-}" dir="${PROBE_DIR:-}"
     if [[ "$pid" =~ ^[0-9]+$ ]]; then
         kill "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
     fi
-    RELAY_PROBE_PID=""
+    PROBE_PID=""
     if [ -n "$dir" ]; then
+        # 目录由运行器用 mktemp 创建，只含本次探测的配置与日志。
         rm -rf -- "$dir" || return 1
     fi
-    RELAY_PROBE_DIR=""
+    PROBE_DIR=""
+}
+
+_probe_run() { # 造配置函数 判定函数 尝试次数 失败标题
+    local build_fn="$1" probe_fn="$2" tries="${3:-2}" label="${4:-自检}"
+    local dir conf errtxt port pid i rc=1
+
+    [ -x "$SINGBOX_BIN" ] || { _error "${label}失败：找不到可执行的 sing-box"; return 1; }
+    port=$(_warp_pick_free_port) || { _error "${label}失败：无法取得空闲探测端口"; return 1; }
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/singboxlite-probe.XXXXXX") || return 1
+    PROBE_DIR="$dir"
+    conf="${dir}/probe.json"
+    errtxt="${dir}/probe.err"
+    PROBE_MSG=""
+    PROBE_FAIL_MSG=""
+
+    if ! "$build_fn" "$conf" "$port" "${PROBE_PAYLOAD:-}"; then
+        _error "${label}失败：无法生成探测配置"
+        _probe_cleanup
+        return 1
+    fi
+    if ! "$SINGBOX_BIN" check -c "$conf" >/dev/null 2>"$errtxt"; then
+        _error "${label}配置校验失败: $(head -n 2 "$errtxt" 2>/dev/null | tr '\n' ' ')"
+        _probe_cleanup
+        return 1
+    fi
+
+    # 服务由 systemd/OpenRC 拉起时本进程持有状态锁；探针核心必须关闭该 FD，
+    # 否则锁被子进程继承，后续写入会一直等到超时。
+    if [ "${STATE_LOCK_OWNED:-false}" = true ] && [[ "${STATE_LOCK_FD:-}" =~ ^[0-9]+$ ]]; then
+        "$SINGBOX_BIN" run -c "$conf" >>"$errtxt" 2>&1 8>&- 9>&- 219>&- {STATE_LOCK_FD}>&- &
+    else
+        "$SINGBOX_BIN" run -c "$conf" >>"$errtxt" 2>&1 8>&- 9>&- 219>&- &
+    fi
+    pid=$!
+    PROBE_PID="$pid"
+
+    for i in $(seq 1 "$tries"); do
+        sleep 1
+        if "$probe_fn" "$port"; then
+            rc=0
+            break
+        fi
+        kill -0 "$pid" 2>/dev/null || break
+    done
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    PROBE_PID=""
+
+    if [ "$rc" -eq 0 ]; then
+        [ -z "${PROBE_MSG:-}" ] || _success "$PROBE_MSG"
+    else
+        _error "${PROBE_FAIL_MSG:-${label}失败}"
+        if [ -s "$errtxt" ]; then
+            _warn "sing-box 输出: $(grep -iE 'error|fatal' "$errtxt" 2>/dev/null | head -n 2 | tr '\n' ' ')"
+        fi
+    fi
+    _probe_cleanup || rc=1
+    return "$rc"
+}
+# --- 探针运行器结束 ---
+
+# --- 中转链路自检 ---
+# 自检只回答一个问题：这台中转机拿着刚写入的落地 outbound，能不能真的穿过落地。
+# 入口侧（客户端 → 本机）需要真实公网路径，本机环回无法代替，因此不在自检范围内。
+
+_relay_probe_config() { # 配置文件 端口 落地 outbound JSON
+    # 只带落地 outbound、不留 direct 兜底，否则路由写错也会"自检通过"。
+    jq -n --argjson ob "$3" --argjson port "$2" '{
+        log: {level: "warn"},
+        inbounds: [{type: "socks", tag: "relay-probe-in", listen: "127.0.0.1", listen_port: $port}],
+        outbounds: [$ob],
+        route: {rules: [], final: $ob.tag}
+    }' > "$1"
+}
+
+_relay_probe_verdict() { # 端口
+    local port="$1" code
+    code=$(curl -s --max-time "${RELAY_PROBE_MAX_TIME:-6}" --socks5-hostname "127.0.0.1:${port}" \
+        -o /dev/null -w '%{http_code}' "$RELAY_PROBE_URL" 2>/dev/null)
+    # 任意合法 HTTP 状态码都算通过：探测端点回 4xx/5xx 也说明链路已经打通。
+    if [[ "$code" =~ ^[1-9][0-9]{2}$ ]]; then
+        PROBE_MSG="中转链路自检通过：经落地 outbound 完成一次 HTTP 请求（${code}）"
+        return 0
+    fi
+    PROBE_FAIL_MSG="中转链路自检失败：无法经落地 outbound 访问探测端点"
+    return 1
 }
 
 _relay_selfcheck() { # 落地 outbound tag
-    local out_tag="$1" dir conf errtxt port pid i http_code rc=1 outbound_json
-    local tries="${RELAY_PROBE_TRIES:-2}" max_t="${RELAY_PROBE_MAX_TIME:-6}"
-
+    local out_tag="$1" outbound_json=""
     if [ "${SINGBOXLITE_RELAY_PROBE:-1}" = "0" ]; then
         _warn "已按 SINGBOXLITE_RELAY_PROBE=0 跳过中转链路自检"
         return 0
@@ -965,72 +1051,17 @@ _relay_selfcheck() { # 落地 outbound tag
         _error "自检失败：缺少落地 outbound 或 relay.json 不可读"
         return 1
     fi
-    if [ ! -x "$SINGBOX_BIN" ]; then
-        _error "自检失败：找不到可执行的 sing-box"
+    if [ -z "${RELAY_PROBE_URL:-}" ]; then
+        _error "自检失败：探测端点未配置（RELAY_PROBE_URL）"
         return 1
     fi
-
     outbound_json=$(jq -c --arg t "$out_tag" '[.outbounds[]? | select(.tag == $t)][0] // empty' "$RELAY_CONFIG_FILE" 2>/dev/null)
     if [ -z "$outbound_json" ]; then
         _error "自检失败：relay.json 中找不到落地 outbound $out_tag"
         return 1
     fi
-
-    port=$(_warp_pick_free_port) || { _error "自检失败：无法取得空闲探测端口"; return 1; }
-    dir=$(mktemp -d "${TMPDIR:-/tmp}/singboxlite-relay-probe.XXXXXX") || return 1
-    RELAY_PROBE_DIR="$dir"
-    conf="${dir}/probe.json"
-    errtxt="${dir}/probe.err"
-
-    if ! jq -n --argjson ob "$outbound_json" --argjson port "$port" '{
-            log: {level: "warn"},
-            inbounds: [{type: "socks", tag: "relay-probe-in", listen: "127.0.0.1", listen_port: $port}],
-            outbounds: [$ob],
-            route: {rules: [], final: $ob.tag}
-        }' > "$conf"; then
-        _error "自检失败：无法生成探测配置"
-        _relay_chain_probe_cleanup
-        return 1
-    fi
-    # 探针配置只带落地 outbound、不留 direct 兜底，否则路由写错也会"自检通过"。
-    if ! "$SINGBOX_BIN" check -c "$conf" >/dev/null 2>"$errtxt"; then
-        _error "自检配置校验失败: $(head -n 2 "$errtxt" 2>/dev/null | tr '\n' ' ')"
-        _relay_chain_probe_cleanup
-        return 1
-    fi
-
-    if [ "${STATE_LOCK_OWNED:-false}" = true ] && [[ "${STATE_LOCK_FD:-}" =~ ^[0-9]+$ ]]; then
-        "$SINGBOX_BIN" run -c "$conf" >>"$errtxt" 2>&1 8>&- 9>&- 219>&- {STATE_LOCK_FD}>&- &
-    else
-        "$SINGBOX_BIN" run -c "$conf" >>"$errtxt" 2>&1 8>&- 9>&- 219>&- &
-    fi
-    pid=$!
-    RELAY_PROBE_PID="$pid"
-
-    for i in $(seq 1 "$tries"); do
-        sleep 1
-        http_code=$(curl -s --max-time "$max_t" --socks5-hostname "127.0.0.1:${port}" \
-            -o /dev/null -w '%{http_code}' "$RELAY_PROBE_URL" 2>/dev/null)
-        if [[ "$http_code" =~ ^[1-9][0-9][0-9]$ ]]; then
-            rc=0
-            break
-        fi
-        kill -0 "$pid" 2>/dev/null || break
-    done
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-    RELAY_PROBE_PID=""
-
-    if [ "$rc" -eq 0 ]; then
-        _success "中转链路自检通过：经落地 outbound 完成一次 HTTP 请求（${http_code}）"
-    else
-        _error "中转链路自检失败：无法经落地 outbound 访问探测端点"
-        if [ -s "$errtxt" ]; then
-            _warn "sing-box 输出: $(grep -iE 'error|fatal' "$errtxt" 2>/dev/null | head -n 2 | tr '\n' ' ')"
-        fi
-    fi
-    _relay_chain_probe_cleanup || rc=1
-    return "$rc"
+    PROBE_PAYLOAD="$outbound_json"
+    _probe_run _relay_probe_config _relay_probe_verdict "${RELAY_PROBE_TRIES:-2}" "中转链路自检"
 }
 # --- 中转链路自检结束 ---
 # 服务管理
@@ -1832,7 +1863,8 @@ _check_root() {
 # Token 只携带这个用户的凭据。撤销一条链路只摘掉对应用户，直连客户端凭据不受影响。
 # 协议无关：专属用户的字段形状直接沿用该 inbound 现有 users[0]（uuid / password / 两者），
 # 因此后续新增协议只要 inbound 支持 users[] 就自动可用，无需在这里再写一份协议分支。
-RELAY_TOKEN_FILE="${RELAY_AUX_DIR}/relay_tokens.json"
+# 已在全局变量段声明；这里保留兜底，便于该块被测试单独抽取。
+RELAY_TOKEN_FILE="${RELAY_TOKEN_FILE:-${RELAY_AUX_DIR}/relay_tokens.json}"
 
 _relay_scope_supported() { # inbound JSON
     printf '%s' "$1" | jq -e '
@@ -4690,7 +4722,7 @@ _menu() {
         echo -e "${CYAN}"
         echo "  ╔═══════════════════════════════════════╗"
         echo "  ║       singbox-lite 进阶转发管理       ║"
-        echo "  ║                (v25)                  ║"
+        echo "  ║                (v26)                  ║"
         echo "  ╚═══════════════════════════════════════╝"
         echo -e "${NC}"
 
@@ -5177,74 +5209,42 @@ _warp_sync_relay() { # [drop] 强行摘除该出口（卸载时用）
 }
 # 出口自检：用临时 sing-box 进程实际拨号并回读 cdn-cgi/trace。
 # `sing-box check` 只校验结构、不校验 outbound 引用，因此不能替代真实探测。
-_warp_selfcheck() { # [verbose]
-    local verbose="${1:-}" dir conf errtxt port pid i trace rc=1 tries="${WARP_PROBE_TRIES:-12}"
-    local elapsed="" max_t="${WARP_PROBE_MAX_TIME:-4}"
+_warp_probe_config() { # 配置文件 端口
     local ep_json
-    [ -x "$SINGBOX_BIN" ] || return 1
-    [ -s "$WARP_REG_FILE" ] || return 1
-    ep_json=$(_warp_build_endpoint_json 2>/dev/null)
+    ep_json=$(_warp_build_endpoint_json 2>/dev/null) || return 1
     [ -n "$ep_json" ] && [ "$ep_json" != "null" ] || return 1
-    dir=$(mktemp -d "${TMPDIR:-/tmp}/singboxlite-warp-probe.XXXXXX") || return 1
-    WARP_PROBE_DIR="$dir"
-    conf="${dir}/probe.json"
-    errtxt="${dir}/probe.err"
-    if ! port=$(_warp_pick_free_port); then
-        _relay_probe_cleanup
-        return 1
-    fi
-    if ! jq -n --argjson ep "$ep_json" --argjson port "$port" '
-        {
+    jq -n --argjson ep "$ep_json" --argjson port "$2" '{
           log: {level: "warn"},
           dns: {servers: [{type: "local", tag: "dns-local"}], final: "dns-local", strategy: "prefer_ipv4"},
           inbounds: [{type: "socks", tag: "warp-probe-in", listen: "127.0.0.1", listen_port: $port}],
           endpoints: [$ep],
           route: {rules: [], final: $ep.tag}
-        }' > "$conf"; then
-        _error "无法生成 WARP 自检配置"
-        _relay_probe_cleanup
+        }' > "$1"
+}
+
+_warp_probe_verdict() { # 端口
+    local port="$1" elapsed trace
+    elapsed=$(curl -s --max-time "${WARP_PROBE_MAX_TIME:-4}" --socks5-hostname "127.0.0.1:${port}" \
+        -o "${PROBE_DIR}/trace.out" -w '%{time_total}' "$WARP_TRACE_URL" 2>/dev/null)
+    trace=$(cat "${PROBE_DIR}/trace.out" 2>/dev/null)
+    if ! printf '%s' "$trace" | grep -qE '^warp=(on|plus)'; then
+        PROBE_FAIL_MSG="WARP 出口自检失败：无法经 WARP 访问 ${WARP_TRACE_URL}"
         return 1
     fi
-    if ! "$SINGBOX_BIN" check -c "$conf" >/dev/null 2>"$errtxt"; then
-        _error "WARP 自检配置校验失败: $(head -n 2 "$errtxt" 2>/dev/null | tr '\n' ' ')"
-        _relay_probe_cleanup
-        return 1
-    fi
-    if [ "${STATE_LOCK_OWNED:-false}" = true ] && [[ "${STATE_LOCK_FD:-}" =~ ^[0-9]+$ ]]; then
-        "$SINGBOX_BIN" run -c "$conf" >>"$errtxt" 2>&1 8>&- 9>&- 219>&- {STATE_LOCK_FD}>&- &
-    else
-        "$SINGBOX_BIN" run -c "$conf" >>"$errtxt" 2>&1 8>&- 9>&- 219>&- &
-    fi
-    pid=$!
-    WARP_PROBE_PID="$pid"
-    for i in $(seq 1 "$tries"); do
-        sleep 1
-        elapsed=$(curl -s --max-time "$max_t" --socks5-hostname "127.0.0.1:${port}" \
-            -o "${dir}/trace.out" -w '%{time_total}' "$WARP_TRACE_URL" 2>/dev/null)
-        trace=$(cat "${dir}/trace.out" 2>/dev/null)
-        if printf '%s' "$trace" | grep -qE '^warp=(on|plus)'; then
-            rc=0
-            break
-        fi
-        kill -0 "$pid" 2>/dev/null || break
-    done
-    kill "$pid" 2>/dev/null
-    wait "$pid" 2>/dev/null
-    WARP_PROBE_PID=""
-    if [ "$rc" -eq 0 ]; then
-        WARP_TRACE_RESULT=$(printf '%s' "$trace" | grep -E '^(warp|ip|loc)=' | tr '\n' ' ')
-        # 首包耗时用于判断「能握手但转发慢」，供入口选择排掉慢入口。
-        WARP_TRACE_MS=$(awk -v t="${elapsed:-0}" 'BEGIN { printf "%d", t * 1000 }' 2>/dev/null)
-        [ -n "$WARP_TRACE_MS" ] || WARP_TRACE_MS=0
-        [ "$verbose" = "verbose" ] && _info "出口自检通过: ${WARP_TRACE_RESULT}（首包 ${WARP_TRACE_MS}ms）"
-    else
-        _error "WARP 出口自检失败：无法经 WARP 访问 ${WARP_TRACE_URL}"
-        if [ -s "$errtxt" ]; then
-            _warn "sing-box 输出: $(grep -iE 'error|fatal' "$errtxt" 2>/dev/null | head -n 2 | tr '\n' ' ')"
-        fi
-    fi
-    _relay_probe_cleanup || rc=1
-    return "$rc"
+    WARP_TRACE_RESULT=$(printf '%s' "$trace" | grep -E '^(warp|ip|loc)=' | tr '\n' ' ')
+    # 首包耗时用于判断「能握手但转发慢」，供入口选择排掉慢入口。
+    WARP_TRACE_MS=$(awk -v t="${elapsed:-0}" 'BEGIN { printf "%d", t * 1000 }' 2>/dev/null)
+    [ -n "$WARP_TRACE_MS" ] || WARP_TRACE_MS=0
+    [ "${WARP_PROBE_VERBOSE:-}" = "verbose" ] && PROBE_MSG="出口自检通过: ${WARP_TRACE_RESULT}（首包 ${WARP_TRACE_MS}ms）"
+    return 0
+}
+
+_warp_selfcheck() { # [verbose]
+    # 预检保持静默：入口选择会对十几个候选逐个调用，缺核心或缺注册时不必刷屏。
+    [ -x "$SINGBOX_BIN" ] || return 1
+    [ -s "$WARP_REG_FILE" ] || return 1
+    WARP_PROBE_VERBOSE="${1:-}"
+    _probe_run _warp_probe_config _warp_probe_verdict "${WARP_PROBE_TRIES:-12}" "WARP 出口自检"
 }
 
 _warp_commit() { # [yes|no] 是否执行出口自检 [keep|drop] 是否摘除出口

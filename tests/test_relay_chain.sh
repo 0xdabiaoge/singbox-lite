@@ -44,7 +44,9 @@ check_rc() { # 描述 期望(0/非0) 实际返回码
 # --- 抽取被测代码 -------------------------------------------------------
 # singbox.sh / advanced_relay.sh 都不能整体 source，按注释锚点抽取自检块。
 awk '/^# --- 中转链路自检 ---$/,/^# --- 中转链路自检结束 ---$/' "$ROOT/advanced_relay.sh" > "$WORK/selfcheck.sh"
+awk '/^# --- 探针运行器 ---$/,/^# --- 探针运行器结束 ---$/' "$ROOT/advanced_relay.sh" > "$WORK/probe-runner.sh"
 [ -s "$WORK/selfcheck.sh" ] || { echo "抽取中转链路自检块失败" >&2; exit 1; }
+[ -s "$WORK/probe-runner.sh" ] || { echo "抽取探针运行器块失败" >&2; exit 1; }
 
 SINGBOX_DIR="$WORK/etc"
 RELAY_CONFIG_FILE="$SINGBOX_DIR/relay.json"
@@ -60,6 +62,9 @@ _error() { printf '[错误] %s\n' "$1" >&2; }
 _success() { printf '[成功] %s\n' "$1" >&2; }
 _warn() { printf '[注意] %s\n' "$1" >&2; }
 
+# 运行器与自检块同属被测代码：自检只负责配置与判定，拉起核心与清理都在运行器里。
+# shellcheck disable=SC1090
+. "$WORK/probe-runner.sh"
 # shellcheck disable=SC1090
 . "$WORK/selfcheck.sh"
 
@@ -133,7 +138,7 @@ check "自检失败回滚原配置" "yes" "$(printf '%s\n' "$self_block" | grep 
 check "自检失败重启回原状态" "yes" "$(printf '%s\n' "$self_block" | grep -q '_manage_service restart' && echo yes || echo no)"
 
 exit_fn=$(sed -n '/^_relay_exit() {$/,/^}$/p' "$ROOT/advanced_relay.sh")
-check "退出收尾清理探测进程" "yes" "$(printf '%s\n' "$exit_fn" | grep -q '_relay_chain_probe_cleanup' && echo yes || echo no)"
+check "退出收尾清理探测进程" "yes" "$(printf '%s\n' "$exit_fn" | grep -q '_probe_cleanup' && echo yes || echo no)"
 
 # --- 2. 成功路径：探针配置与清理 ----------------------------------------
 echo '== 成功路径 =='
@@ -143,7 +148,7 @@ _relay_selfcheck relay-out-20000; rc=$?
 check_rc "自检返回 0" 0 "$rc"
 check "探针核心已启动" "yes" "$([ -f "$PROBE_PID_FILE" ] && echo yes || echo no)"
 check "探针核心已被清理" "stopped" "$(pid=$(cat "$PROBE_PID_FILE" 2>/dev/null); kill -0 "${pid:-0}" 2>/dev/null && echo running || echo stopped)"
-check "探针目录已删除" "" "${RELAY_PROBE_DIR:-}"
+check "探针目录已删除" "" "${PROBE_DIR:-}"
 check "临时目录无残留" "" "$(ls -A "$TMPDIR" 2>/dev/null)"
 check "探针经环回 SOCKS 入口" "127.0.0.1:48000" "$(awk -F'\t' 'NR==1{print $1}' "$PROBE_ARGS_FILE" 2>/dev/null)"
 check "探针访问配置的端点" "$RELAY_PROBE_URL" "$(awk -F'\t' 'NR==1{print $2}' "$PROBE_ARGS_FILE" 2>/dev/null)"
@@ -161,7 +166,7 @@ rm -f "$PROBE_PID_FILE" "$PROBE_CONF_COPY"
 _relay_selfcheck relay-out-20000 >> "$WORK/errors" 2>&1; rc=$?
 check_rc "探测无标记时返回非零" 1 "$rc"
 check "失败后探针核心已清理" "stopped" "$(pid=$(cat "$PROBE_PID_FILE" 2>/dev/null); kill -0 "${pid:-0}" 2>/dev/null && echo running || echo stopped)"
-check "失败后探针目录已删除" "" "${RELAY_PROBE_DIR:-}"
+check "失败后探针目录已删除" "" "${PROBE_DIR:-}"
 check "失败有可读报错" "yes" "$(grep -q '自检失败' "$WORK/errors" && echo yes || echo no)"
 STUB_HTTP_CODE="200"
 
@@ -196,9 +201,9 @@ mkdir -p "$cleanup_dir"
 ( trap 'exit 0' TERM; while :; do sleep 1; done ) &
 child=$!
 sleep 1
-RELAY_PROBE_PID="$child"
-RELAY_PROBE_DIR="$cleanup_dir"
-_relay_chain_probe_cleanup
+PROBE_PID="$child"
+PROBE_DIR="$cleanup_dir"
+_probe_cleanup
 check "清理函数停止子进程" "stopped" "$(kill -0 "$child" 2>/dev/null && echo running || echo stopped)"
 check "清理函数删除目录" "no" "$([ -d "$cleanup_dir" ] && echo yes || echo no)"
 
@@ -206,8 +211,8 @@ check "清理函数删除目录" "no" "$([ -d "$cleanup_dir" ] && echo yes || ec
 seed_relay
 rm -f "$PROBE_PID_FILE"
 (
-    trap '_relay_chain_probe_cleanup' EXIT
-    trap '_relay_chain_probe_cleanup; exit 143' TERM
+    trap '_probe_cleanup' EXIT
+    trap '_probe_cleanup; exit 143' TERM
     owner="$BASHPID"
     curl() { kill -TERM "$owner"; }
     _relay_selfcheck relay-out-20000

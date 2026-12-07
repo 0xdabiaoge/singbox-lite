@@ -44,7 +44,9 @@ check_rc() { # 描述 期望(0/非0) 实际返回码
 # --- 抽取被测代码 -------------------------------------------------------
 # singbox.sh / advanced_relay.sh 都不能整体 source，按注释锚点抽取 WARP 块。
 awk '/^# --- WARP 出口 ---$/,/^# --- WARP 出口结束 ---$/' "$ROOT/advanced_relay.sh" > "$WORK/warp_block.sh"
+awk '/^# --- 探针运行器 ---$/,/^# --- 探针运行器结束 ---$/' "$ROOT/advanced_relay.sh" > "$WORK/probe_runner.sh"
 [ -s "$WORK/warp_block.sh" ] || { echo "抽取 WARP 出口块失败" >&2; exit 1; }
+[ -s "$WORK/probe_runner.sh" ] || { echo "抽取探针运行器块失败" >&2; exit 1; }
 
 # 这些基础设施是被测代码的真实依赖（原子写、事务快照），必须用真实实现。
 for fn in _make_same_dir_tmp _atomic_modify_json _atomic_write_json \
@@ -72,7 +74,7 @@ _state_lock_release() { return 0; }
 
 # shellcheck disable=SC1090
 for f in _make_same_dir_tmp _atomic_modify_json _atomic_write_json \
-         _restart_checked transactions warp_block; do
+         _restart_checked transactions probe_runner warp_block; do
     . "$WORK/${f}.sh"
 done
 
