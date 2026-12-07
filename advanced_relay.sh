@@ -57,6 +57,8 @@ RELAY_CLASH_YAML="${RELAY_AUX_DIR}/clash.yaml"
 RELAY_CONFIG_FILE="${RELAY_AUX_DIR}/relay.json"
 # 落地侧凭据台账（[9] 撤销用），随 config.json 一起进 landing 事务快照。
 RELAY_TOKEN_FILE="${RELAY_AUX_DIR}/relay_tokens.json"
+# 中转侧待回收台账（[10] 用）：删除链路只把编号标记为 released，不随链路一起消失。
+RELAY_TOKEN_REF_FILE="${RELAY_AUX_DIR}/relay_token_refs.json"
 STATE_LOCK_FILE="${SINGBOX_DIR}/.singboxlite.lock"
 RUN_DIR="/run/singboxlite"
 SINGBOX_PID_FILE="${RUN_DIR}/sing-box.pid"
@@ -761,7 +763,7 @@ _txn_restore_state() {
     case "$original_service_state" in running|stopped) ;; *) return 1 ;; esac
     local -a required
     case "$type" in
-        relay) required=(relay links clash) ;;
+        relay) required=(relay links refs clash) ;;
         pf) required=(relay pf) ;;
         warp) required=(relay warp-reg warp-rules warp-nodes) ;;
         landing) required=(config tokens) ;;
@@ -904,6 +906,7 @@ _relay_txn_snapshot() {
     shift 2
     _txn_snapshot_file "$dir" relay "$RELAY_CONFIG_FILE" &&
         _txn_snapshot_file "$dir" links "${RELAY_AUX_DIR}/relay_links.json" &&
+        _txn_snapshot_file "$dir" refs "${RELAY_TOKEN_REF_FILE:-${RELAY_AUX_DIR}/relay_token_refs.json}" &&
         _txn_snapshot_file "$dir" clash "$RELAY_CLASH_YAML" || return 1
     tags=$(jq -r '.inbounds[]? | .tag // empty | select(test("^(vless-reality|hysteria2|tuic|anytls|shadowsocks)-in-[0-9]+$"))' "$RELAY_CONFIG_FILE") || return 1
     while IFS= read -r tag; do
@@ -1829,14 +1832,8 @@ _import_link_config() {
         read -r -p "  按回车键返回..."
         return
     }
-    local dest_type dest_addr dest_port
-    IFS=$'\t' read -r dest_type dest_addr dest_port <<< "$(printf '%s' "$outbound_json" | jq -r '[.type,.server,(.server_port|tostring)] | @tsv')"
-    if ! _valid_server_address "$dest_addr"; then
-        _error "解析结果中的服务器地址无效"
-        read -r -p "  按回车键返回..."
-        return 1
-    fi
-    _finalize_relay_setup "$dest_type" "$dest_addr" "$dest_port" "$outbound_json" || { read -r -p "  按回车键返回..."; return 1; }
+    # 地址与端口由 _finalize_relay_setup 从 outbound 自身派生并校验，这里不再重复解析一遍。
+    _finalize_relay_setup "$outbound_json" || { read -r -p "  按回车键返回..."; return 1; }
 }
 
 # 检查依赖 (主脚本已预装绝大部分，此处仅做快速校验)
@@ -1957,6 +1954,13 @@ _relay_token_meta() { # 解密后的 Token JSON -> 落地节点<TAB>作用域<TA
     [[ "${tag:-}" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || tag=""
     case "${scope:-}" in user|none) ;; *) scope="" ;; esac
     printf '%s\t%s\t%s' "$tag" "$scope" "$id"
+}
+
+# 落地元信息一路走来始终是同一组三个值，打包成一个参数即可，
+# 免得共享函数为了传编号/作用域/节点 tag 长出三个并列参数。
+_relay_landing_meta() { # 落地节点 tag 作用域 凭据编号 -> JSON
+    jq -cn --arg tag "${1:-}" --arg scope "${2:-}" --arg id "${3:-}" \
+        '{landing_inbound: $tag, token_scope: $scope, token_id: $id}'
 }
 
 _relay_scope_ledger_rows() { # 编号<TAB>用户<TAB>节点<TAB>协议<TAB>创建时间<TAB>active|stale
@@ -2116,6 +2120,35 @@ _relay_scope_unbind() { # 凭据编号
     return 0
 }
 
+# Token 的四种来路只在解码方式上不同：ENC2（口令分离）、旧版 ENC（口令内嵌）、
+# 裸 base64、明文 JSON。抽成一个函数，测试才能覆盖真实分支而不是比对源码字符串。
+_relay_token_decrypt() { # Token 文本 口令 -> stdout；解不出来时输出为空
+    local token="${1:-}" pass="${2:-}" body=""
+    case "$token" in
+        ENC2:*)
+            [ -n "$pass" ] || return 0
+            printf '%s' "${token#ENC2:}" |
+                openssl enc -aes-256-cbc -pbkdf2 -d -a -A -pass fd:3 3<<<"$pass" 2>/dev/null
+            ;;
+        ENC:*)
+            # 旧版把口令和密文一起塞在 Token 里，只能拆开用。
+            pass=$(printf '%s' "$token" | cut -d':' -f2)
+            body=$(printf '%s' "$token" | cut -d':' -f3-)
+            printf '%s' "$body" |
+                openssl enc -aes-256-cbc -pbkdf2 -d -a -A -pass fd:3 3<<<"$pass" 2>/dev/null
+            ;;
+        *)
+            printf '%s' "$token" | base64 -d 2>/dev/null
+            ;;
+    esac
+}
+
+# 落地机看不到中转机的台账，跨机回收只能由人把编号粘过来。
+# 这里只做「从任意文本里挑出 12 位十六进制编号」，大小写与分隔符都不要求。
+_relay_scope_parse_ids() { # 粘贴文本 -> 每行一个合法编号
+    printf '%s' "$1" | tr 'A-F' 'a-f' | tr -c 'a-f0-9' '\n' | grep -Ex '[0-9a-f]{12}' || true
+}
+
 _relay_scope_revoke() {
     echo -e "\n  ${CYAN}【落地机：撤销中转专属凭据】${NC}"
     local rows="" id="" user="" tag="" proto="" created="" state="" choice="" confirm=""
@@ -2140,16 +2173,40 @@ _relay_scope_revoke() {
     echo ""
     echo -e "    ${YELLOW}[0]${NC} 取消"
     echo ""
-    read -p "  请选择要撤销的凭据序号 [1-$((i-1))]: " choice || return 0
+    read -p "  请选择序号，或粘贴编号批量撤销: " choice || return 0
     if [ -z "$choice" ] || [ "$choice" = "0" ]; then return 0; fi
-    if ! [[ "$choice" =~ ^[1-9][0-9]*$ ]] || [ "$choice" -ge "$i" ]; then
-        _error "无效序号"
+    if [[ "$choice" =~ ^[1-9][0-9]*$ ]]; then
+        if [ "$choice" -ge "$i" ]; then
+            _error "无效序号"
+            return 0
+        fi
+        id="${ids[$((choice-1))]}"
+        read -r -p "  撤销后使用该凭据的中转链路会立即断流，确认撤销? (y/N): " confirm || return 0
+        [[ "$confirm" == "y" || "$confirm" == "Y" ]] || return 0
+        _relay_scope_unbind "$id"
+        read -p "  按回车键返回..." || true
         return 0
     fi
-    id="${ids[$((choice-1))]}"
-    read -r -p "  撤销后使用该凭据的中转链路会立即断流，确认撤销? (y/N): " confirm || return 0
+    local pasted="" ok=0 bad=0 one=""
+    pasted=$(_relay_scope_parse_ids "$choice")
+    if [ -z "$pasted" ]; then
+        _error "没有识别到合法凭据编号（12 位十六进制）。"
+        read -p "  按回车键返回..." || true
+        return 0
+    fi
+    _warn "将撤销以下凭据，使用它们的中转链路会立即断流："
+    while IFS= read -r one; do printf '    %s\n' "$one"; done <<< "$pasted"
+    read -r -p "  确认撤销以上凭据? (y/N): " confirm || return 0
     [[ "$confirm" == "y" || "$confirm" == "Y" ]] || return 0
-    _relay_scope_unbind "$id"
+    while IFS= read -r one; do
+        [ -n "$one" ] || continue
+        if _relay_scope_unbind "$one"; then ok=$((ok + 1)); else bad=$((bad + 1)); fi
+    done <<< "$pasted"
+    if [ "$bad" -eq 0 ]; then
+        _success "已撤销 ${ok} 个凭据。"
+    else
+        _warn "批量撤销结束：成功 ${ok} 个，失败 ${bad} 个（失败项通常是编号不存在）。"
+    fi
     read -p "  按回车键返回..." || true
 }
 # --- 中转凭据作用域结束 ---
@@ -2484,15 +2541,18 @@ _cleanup_pending_relay_assets() {
 }
 
 # --- 通用：完成中转配置 (Inbound + Outbound写入) ---
-# 参数: $1=dest_type, $2=dest_addr, $3=dest_port, $4=outbound_json, $5=凭据编号, $6=作用域, $7=落地节点 tag
+# 参数: $1=落地 outbound JSON, $2=落地元信息 JSON（token_id/token_scope/landing_inbound，可省略）
 _finalize_relay_setup() {
-    local dest_type="$1"
-    local dest_addr="$2"
-    local dest_port="$3"
-    local outbound_json="$4"
-    local token_id="${5:-}"
-    local token_scope="${6:-}"
-    local landing_inbound="${7:-}"
+    local outbound_json="${1:-}"
+    local landing_meta="${2:-}"
+    [ -n "$landing_meta" ] || landing_meta='{}'
+    # dest 三元组在两个调用点都只能从 outbound 自身拿到，没必要让调用方再解析一遍、再校验一遍。
+    local dest_type="" dest_addr="" dest_port=""
+    IFS=$'\t' read -r dest_type dest_addr dest_port <<< \
+        "$(printf '%s' "$outbound_json" | jq -r '[.type // "", (.server // .addr // ""), ((.server_port // .port // "") | tostring)] | @tsv' 2>/dev/null)"
+    local token_id="" token_scope="" landing_inbound=""
+    IFS=$'\t' read -r token_id token_scope landing_inbound <<< \
+        "$(printf '%s' "$landing_meta" | jq -r '[.token_id // "", .token_scope // "", .landing_inbound // ""] | @tsv' 2>/dev/null)"
     _relay_write_boundary || return 1
     
     if ! _valid_port "$dest_port" || ! _valid_server_address "$dest_addr"; then
@@ -2885,6 +2945,15 @@ _finalize_relay_setup() {
         _state_lock_release
         return 1
     fi
+    # 落地侧凭据不会随链路删除失效，先把编号记进本机台账，供 [10] 事后回收。
+    if [ -n "$token_id" ] && ! _relay_ref_upsert "$token_id" "$node_name" active; then
+        if _txn_rollback "$txn_dir"; then
+            _error "待回收凭据台账写入失败，已恢复原配置"
+        fi
+        _manage_service restart >/dev/null 2>&1 || _warn "回滚后重启失败，请手动重启 sing-box"
+        _state_lock_release
+        return 1
+    fi
     local commit_rc=0
     _txn_finish "$txn_dir" || commit_rc=1
     _state_lock_release
@@ -2905,6 +2974,74 @@ _finalize_relay_setup() {
     return 0
 }
 
+# 删除链路只是删掉中转侧记录，凭据仍留在落地机且继续有效。
+# 提示文案集中一处，免得 [5] 与 [7] 各写一遍再慢慢走样。
+_relay_pending_revoke_notice() { # 凭据编号（逗号分隔）
+    local ids="${1:-}"
+    [ -n "$ids" ] || return 0
+    _warn "落地侧专属凭据仍在生效: ${ids}"
+    _info "回收方式: 在落地机【进阶功能】-> [9] 按编号撤销；本机 [10] 可随时回看清单。"
+}
+
+# 中转机删掉链路只是删掉本地记录，落地侧凭据仍然有效。
+# 编号留在本机台账里，才能事后成批带回落地机回收，而不是靠操作者当场抄一遍。
+_relay_ref_upsert() { # 凭据编号 标签 状态(active|released)
+    local id="${1:-}" label="${2:-}" state="${3:-active}" now
+    [[ "$id" =~ ^[0-9a-f]{12}$ ]] || return 0
+    [ -f "$RELAY_TOKEN_REF_FILE" ] || printf '{}\n' > "$RELAY_TOKEN_REF_FILE" || return 1
+    now=$(date '+%Y-%m-%d %H:%M:%S') || return 1
+    _atomic_modify_json "$RELAY_TOKEN_REF_FILE" '
+        .[$id] = ((.[$id] // {}) + {state: $state})
+        | if $label != "" then .[$id].label = $label else . end
+        | .[$id].created_at = (.[$id].created_at // $now)
+        | if $state == "released" then .[$id].released_at = $now else . end
+    ' --arg id "$id" --arg label "$label" --arg state "$state" --arg now "$now"
+}
+
+_relay_refs_pending() { # 编号<TAB>标签<TAB>释放时间
+    [ -s "$RELAY_TOKEN_REF_FILE" ] || return 0
+    jq -r 'to_entries[] | select((.value.state // "") == "released")
+        | [.key, (.value.label // ""), (.value.released_at // "")] | @tsv' \
+        "$RELAY_TOKEN_REF_FILE" 2>/dev/null
+}
+
+_relay_refs_menu() {
+    echo -e "\n  ${CYAN}【中转机：待回收凭据清单】${NC}"
+    local rows="" id="" label="" when="" confirm="" choice=""
+    rows=$(_relay_refs_pending)
+    if [ -z "$rows" ]; then
+        _success "没有待回收的落地侧凭据。"
+        read -p "  按回车键返回..." || true
+        return 0
+    fi
+    echo -e "  以下凭据在落地机仍然有效（本机已删除对应链路）："
+    echo ""
+    while IFS=$'\t' read -r id label when; do
+        [ -n "$id" ] || continue
+        printf '    %s  %s\n' "$id" "${label:--}"
+        printf '        释放时间: %s\n' "${when:--}"
+    done <<< "$rows"
+    echo ""
+    _info "回收方式：登录落地机 ->【进阶功能】-> [9]，把上面的编号粘贴进去批量撤销。"
+    echo ""
+    echo -e "    ${YELLOW}[C]${NC} 清空本清单（确认已在落地机回收）"
+    echo -e "    ${YELLOW}[0]${NC} 返回"
+    echo ""
+    read -p "  请选择: " choice || return 0
+    case "$choice" in
+        C|c)
+            read -r -p "  确认这些凭据都已在落地机撤销? (y/N): " confirm || return 0
+            [[ "$confirm" == "y" || "$confirm" == "Y" ]] || return 0
+            if _atomic_write_json "$RELAY_TOKEN_REF_FILE" '{}'; then
+                _success "已清空待回收清单。"
+            else
+                _error "清空待回收清单失败。"
+            fi
+            read -p "  按回车键返回..." || true
+            ;;
+    esac
+}
+
 # --- 2. 中转机配置 (导入 Token) ---
 _relay_config() {
     echo -e "\n  ${CYAN}【配置为 [中转机] (导入 Token)】${NC}"
@@ -2914,44 +3051,31 @@ _relay_config() {
     
     if [ -z "$token_input" ]; then _error "输入为空。"; read -r -p "  按回车键返回..."; return; fi
     
-    local decoded_json
-    
+    local decoded_json="" token_passphrase=""
+
     if [[ "$token_input" == ENC2:* ]]; then
         _info "检测到新版分离式加密 Token。"
-        local passphrase encrypted_data
-        encrypted_data="${token_input#ENC2:}"
-        read -r -s -p "  请输入单独收到的解密口令: " passphrase
+        read -r -s -p "  请输入单独收到的解密口令: " token_passphrase
         echo ""
-        decoded_json=$(printf '%s' "$encrypted_data" | openssl enc -aes-256-cbc -pbkdf2 -d -a -A -pass fd:3 3<<<"$passphrase" 2>/dev/null)
-        if [ -z "$decoded_json" ] || ! echo "$decoded_json" | jq . >/dev/null 2>&1; then
-            _error "Token 解密失败！密钥可能不正确。"
-            read -r -p "  按回车键返回..."
-            return
-        fi
-        _success "Token 解密成功。"
     elif [[ "$token_input" == ENC:* ]]; then
         _warn "检测到旧版 Token：它把密钥与密文放在一起，不具备有效保密性。"
         _warn "本次仍兼容导入，之后请重新生成 ENC2 Token。"
-        local legacy_passphrase legacy_encrypted_data
-        legacy_passphrase=$(echo "$token_input" | cut -d':' -f2)
-        legacy_encrypted_data=$(echo "$token_input" | cut -d':' -f3-)
-        decoded_json=$(printf '%s' "$legacy_encrypted_data" | openssl enc -aes-256-cbc -pbkdf2 -d -a -A -pass fd:3 3<<<"$legacy_passphrase" 2>/dev/null)
-        if [ -z "$decoded_json" ] || ! printf '%s' "$decoded_json" | jq . >/dev/null 2>&1; then
-            _error "旧版 Token 解密失败"
-            read -r -p "  按回车键返回..."
-            return
-        fi
-    else
-        # 向后兼容: 尝试旧版 Base64 解码
-        decoded_json=$(echo "$token_input" | base64 -d 2>/dev/null)
-        local decode_status=$?
-        if [ $decode_status -ne 0 ] || [ -z "$decoded_json" ] || ! echo "$decoded_json" | jq . >/dev/null 2>&1; then
-            _error "Token 无效或无法解码！"
-            read -r -p "  按回车键返回..."
-            return
-        fi
-        _warn "检测到旧版未加密 Token，建议在落地机重新生成加密版本。"
     fi
+    decoded_json=$(_relay_token_decrypt "$token_input" "$token_passphrase") || decoded_json=""
+    if [ -z "$decoded_json" ] || ! printf '%s' "$decoded_json" | jq . >/dev/null 2>&1; then
+        case "$token_input" in
+            ENC2:*) _error "Token 解密失败！密钥可能不正确。" ;;
+            ENC:*) _error "旧版 Token 解密失败" ;;
+            *) _error "Token 无效或无法解码！" ;;
+        esac
+        read -r -p "  按回车键返回..."
+        return
+    fi
+    case "$token_input" in
+        ENC2:*) _success "Token 解密成功。" ;;
+        ENC:*) ;;
+        *) _warn "检测到旧版未加密 Token，建议在落地机重新生成加密版本。" ;;
+    esac
     
     # 新版 Token 是 {token_version,token_id,scope,landing,outbound} 信封；
     # 旧版 Token 就是 outbound 本体，两种都必须能导入。
@@ -2997,7 +3121,9 @@ _relay_config() {
     fi
     
     if [ -z "$outbound_json" ]; then _error "Token 解析失败"; read -r -p "  按回车键返回..."; return; fi
-    _finalize_relay_setup "$dest_type" "$dest_addr" "$dest_port" "$outbound_json" "$token_id" "$token_scope" "$landing_inbound" || { read -r -p "  按回车键返回..."; return 1; }
+    local landing_meta_json
+    landing_meta_json=$(_relay_landing_meta "$landing_inbound" "$token_scope" "$token_id")
+    _finalize_relay_setup "$outbound_json" "$landing_meta_json" || { read -r -p "  按回车键返回..."; return 1; }
 }
 
 # --- 3. 查看中转路由 ---
@@ -3067,7 +3193,7 @@ _view_relays() {
 _clear_all_relays() {
     local CONFIG_FILE="$RELAY_CONFIG_FILE"
     local LINKS_FILE="${RELAY_AUX_DIR}/relay_links.json"
-    local txn_dir cleanup_rows relay_tags failed="false" with_nft=false token_ids=""
+    local txn_dir cleanup_rows relay_tags failed="false" with_nft=false token_ids="" ref_id="" ref_label=""
 
     _state_lock_acquire || return 1
     txn_dir=$(_txn_begin) || { _state_lock_release; return 1; }
@@ -3092,7 +3218,14 @@ _clear_all_relays() {
           ]
         | @tsv
     ' "$LINKS_FILE" 2>/dev/null) || failed=true
-    token_ids=$(jq -r '[.[] | .token_id // empty] | unique | join(", ")' "$LINKS_FILE" 2>/dev/null || true)
+    # 清空只删本地记录，落地侧凭据仍然有效：先把编号标记为待回收，再动配置文件。
+    token_ids=""
+    while IFS=$'\t' read -r ref_id ref_label; do
+        [ -n "$ref_id" ] || continue
+        _relay_ref_upsert "$ref_id" "$ref_label" released || failed=true
+        token_ids="${token_ids:+${token_ids}, }${ref_id}"
+    done < <(jq -r '[.[] | select((.token_id // "") != "")] | unique_by(.token_id)
+                   | .[] | [.token_id, (.node_name // "")] | @tsv' "$LINKS_FILE" 2>/dev/null)
 
     while IFS=$'\t' read -r tag node_name hop port; do
         [ -z "$tag" ] && continue
@@ -3151,9 +3284,7 @@ _clear_all_relays() {
     _state_lock_release
     [ "$commit_rc" -eq 0 ] || return 1
     _success "全部中转已清空；主节点、Xray 与端口转发配置均已保留"
-    if [ -n "${token_ids:-}" ]; then
-        _warn "以下落地侧专属凭据仍然有效，请在落地机【进阶功能】-> [9] 逐个撤销: ${token_ids}"
-    fi
+    _relay_pending_revoke_notice "${token_ids:-}"
 }
 
 _delete_relay() {
@@ -3281,14 +3412,21 @@ _delete_relay() {
         _state_lock_release
         return 1
     fi
+    # 链路删了但凭据还在落地机：只标记状态，编号留给 [10] 回收。
+    if [ -n "${token_id_yaml:-}" ] &&
+        ! _relay_ref_upsert "$token_id_yaml" "${node_name_yaml:-}" released; then
+        if _txn_rollback "$txn_dir"; then
+            _error "待回收凭据台账写入失败，已恢复原配置"
+        fi
+        _state_lock_release
+        return 1
+    fi
     local commit_rc=0
     _txn_finish "$txn_dir" || commit_rc=1
     _state_lock_release
     [ "$commit_rc" -eq 0 ] || return 1
     _success "已移除中转链路 [$in_tag]。"
-    if [ -n "${token_id_yaml:-}" ]; then
-        _warn "该链路使用落地侧专属凭据（编号 ${token_id_yaml}）；请到落地机【进阶功能】-> [9] 撤销该凭据以彻底回收权限。"
-    fi
+    _relay_pending_revoke_notice "${token_id_yaml:-}"
 }
 
 # --- 5. 修改中转路由端口 (功能恢复) ---
@@ -4722,7 +4860,7 @@ _menu() {
         echo -e "${CYAN}"
         echo "  ╔═══════════════════════════════════════╗"
         echo "  ║       singbox-lite 进阶转发管理       ║"
-        echo "  ║                (v26)                  ║"
+        echo "  ║                (v28)                  ║"
         echo "  ╚═══════════════════════════════════════╝"
         echo -e "${NC}"
 
@@ -4761,11 +4899,12 @@ _menu() {
         echo ""
         echo -e "  ${CYAN}【凭据管理】${NC}"
         echo -e "    ${GREEN}[9]${NC} 落地机：撤销中转专属凭据"
+        echo -e "    ${GREEN}[10]${NC} 中转机：待回收凭据清单"
         echo ""
         echo -e "  ─────────────────────────────────────────"
         echo -e "    ${YELLOW}[0]${NC} 返回主菜单"
         echo ""
-        read -p "  请输入选项 [0-9]: " choice
+        read -p "  请输入选项 [0-10]: " choice
         case $choice in
             1) _landing_config ;;
             2) _relay_config ;;
@@ -4779,6 +4918,7 @@ _menu() {
                fi ;;
             8) _port_forward_menu ;;
             9) _relay_scope_revoke ;;
+            10) _relay_refs_menu ;;
             0) break ;;
             *) _error "无效输入"; sleep 1 ;;
         esac
