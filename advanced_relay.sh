@@ -2120,6 +2120,29 @@ _relay_scope_unbind() { # 凭据编号
     return 0
 }
 
+# Token 的四种来路只在解码方式上不同：ENC2（口令分离）、旧版 ENC（口令内嵌）、
+# 裸 base64、明文 JSON。抽成一个函数，测试才能覆盖真实分支而不是比对源码字符串。
+_relay_token_decrypt() { # Token 文本 口令 -> stdout；解不出来时输出为空
+    local token="${1:-}" pass="${2:-}" body=""
+    case "$token" in
+        ENC2:*)
+            [ -n "$pass" ] || return 0
+            printf '%s' "${token#ENC2:}" |
+                openssl enc -aes-256-cbc -pbkdf2 -d -a -A -pass fd:3 3<<<"$pass" 2>/dev/null
+            ;;
+        ENC:*)
+            # 旧版把口令和密文一起塞在 Token 里，只能拆开用。
+            pass=$(printf '%s' "$token" | cut -d':' -f2)
+            body=$(printf '%s' "$token" | cut -d':' -f3-)
+            printf '%s' "$body" |
+                openssl enc -aes-256-cbc -pbkdf2 -d -a -A -pass fd:3 3<<<"$pass" 2>/dev/null
+            ;;
+        *)
+            printf '%s' "$token" | base64 -d 2>/dev/null
+            ;;
+    esac
+}
+
 # 落地机看不到中转机的台账，跨机回收只能由人把编号粘过来。
 # 这里只做「从任意文本里挑出 12 位十六进制编号」，大小写与分隔符都不要求。
 _relay_scope_parse_ids() { # 粘贴文本 -> 每行一个合法编号
@@ -3028,44 +3051,31 @@ _relay_config() {
     
     if [ -z "$token_input" ]; then _error "输入为空。"; read -r -p "  按回车键返回..."; return; fi
     
-    local decoded_json
-    
+    local decoded_json="" token_passphrase=""
+
     if [[ "$token_input" == ENC2:* ]]; then
         _info "检测到新版分离式加密 Token。"
-        local passphrase encrypted_data
-        encrypted_data="${token_input#ENC2:}"
-        read -r -s -p "  请输入单独收到的解密口令: " passphrase
+        read -r -s -p "  请输入单独收到的解密口令: " token_passphrase
         echo ""
-        decoded_json=$(printf '%s' "$encrypted_data" | openssl enc -aes-256-cbc -pbkdf2 -d -a -A -pass fd:3 3<<<"$passphrase" 2>/dev/null)
-        if [ -z "$decoded_json" ] || ! echo "$decoded_json" | jq . >/dev/null 2>&1; then
-            _error "Token 解密失败！密钥可能不正确。"
-            read -r -p "  按回车键返回..."
-            return
-        fi
-        _success "Token 解密成功。"
     elif [[ "$token_input" == ENC:* ]]; then
         _warn "检测到旧版 Token：它把密钥与密文放在一起，不具备有效保密性。"
         _warn "本次仍兼容导入，之后请重新生成 ENC2 Token。"
-        local legacy_passphrase legacy_encrypted_data
-        legacy_passphrase=$(echo "$token_input" | cut -d':' -f2)
-        legacy_encrypted_data=$(echo "$token_input" | cut -d':' -f3-)
-        decoded_json=$(printf '%s' "$legacy_encrypted_data" | openssl enc -aes-256-cbc -pbkdf2 -d -a -A -pass fd:3 3<<<"$legacy_passphrase" 2>/dev/null)
-        if [ -z "$decoded_json" ] || ! printf '%s' "$decoded_json" | jq . >/dev/null 2>&1; then
-            _error "旧版 Token 解密失败"
-            read -r -p "  按回车键返回..."
-            return
-        fi
-    else
-        # 向后兼容: 尝试旧版 Base64 解码
-        decoded_json=$(echo "$token_input" | base64 -d 2>/dev/null)
-        local decode_status=$?
-        if [ $decode_status -ne 0 ] || [ -z "$decoded_json" ] || ! echo "$decoded_json" | jq . >/dev/null 2>&1; then
-            _error "Token 无效或无法解码！"
-            read -r -p "  按回车键返回..."
-            return
-        fi
-        _warn "检测到旧版未加密 Token，建议在落地机重新生成加密版本。"
     fi
+    decoded_json=$(_relay_token_decrypt "$token_input" "$token_passphrase") || decoded_json=""
+    if [ -z "$decoded_json" ] || ! printf '%s' "$decoded_json" | jq . >/dev/null 2>&1; then
+        case "$token_input" in
+            ENC2:*) _error "Token 解密失败！密钥可能不正确。" ;;
+            ENC:*) _error "旧版 Token 解密失败" ;;
+            *) _error "Token 无效或无法解码！" ;;
+        esac
+        read -r -p "  按回车键返回..."
+        return
+    fi
+    case "$token_input" in
+        ENC2:*) _success "Token 解密成功。" ;;
+        ENC:*) ;;
+        *) _warn "检测到旧版未加密 Token，建议在落地机重新生成加密版本。" ;;
+    esac
     
     # 新版 Token 是 {token_version,token_id,scope,landing,outbound} 信封；
     # 旧版 Token 就是 outbound 本体，两种都必须能导入。

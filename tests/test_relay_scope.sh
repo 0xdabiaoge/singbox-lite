@@ -21,7 +21,7 @@ if command -v cygpath >/dev/null 2>&1; then
 fi
 trap 'rm -rf "$WORK"' EXIT
 
-for bin in bash jq sed grep awk mktemp od; do
+for bin in bash jq sed grep awk mktemp od openssl; do
     command -v "$bin" >/dev/null 2>&1 || { echo "缺少依赖: $bin" >&2; exit 1; }
 done
 
@@ -341,6 +341,46 @@ check "中转事务快照包含 refs" "yes" \
     "$(grep -q '_txn_snapshot_file "\$dir" refs' "$ROOT/advanced_relay.sh" && echo yes || echo no)"
 check "导入侧解析 Token 信封" "yes" \
     "$(grep -q '_relay_token_meta "\$decoded_json"' "$ROOT/advanced_relay.sh" && echo yes || echo no)"
+
+# --- 7. Token 解码分支 ---------------------------------------------------
+echo '== Token 解码 =='
+token_json='{"token_version":2,"token_id":"abcdef123456","scope":"user","landing":{"inbound_tag":"vless-443"},"outbound":{}}'
+# 口令走 -pass fd:3（不落 ps/历史），但原生 Windows 版 openssl 拿不到 MSYS 的 fd 3，
+# 这两条断言只在 Linux（CI 与目标平台）上执行。
+case "$(uname -s)" in
+    CYGWIN*|MINGW*|MSYS*)
+        echo 'skip  ENC2 / ENC 解密用例（MSYS 下 openssl 读不到 fd 3）'
+        ;;
+    *)
+        enc2_body=$(printf '%s' "$token_json" | openssl enc -aes-256-cbc -pbkdf2 -a -A -pass fd:3 3<<<"tk-pass")
+        check "ENC2 口令分离可解出信封" "$token_json" "$(_relay_token_decrypt "ENC2:$enc2_body" "tk-pass")"
+        check "ENC2 口令错误解不出内容" "" "$(_relay_token_decrypt "ENC2:$enc2_body" "wrong-pass")"
+        check "ENC2 缺口令不输出" "" "$(_relay_token_decrypt "ENC2:$enc2_body" "")"
+        check "旧版 ENC 口令内嵌可解出" "$token_json" "$(_relay_token_decrypt "ENC:tk-pass:$enc2_body" "")"
+        check "旧版 ENC 口令损坏解不出内容" "" "$(_relay_token_decrypt "ENC:bad:$enc2_body" "")"
+        ;;
+esac
+b64_body=$(printf '%s' "$token_json" | base64 | tr -d '\n')
+check "裸 base64 向后兼容" "$token_json" "$(_relay_token_decrypt "$b64_body" "")"
+check "不可解码的输入不是合法 JSON" "yes" \
+    "$(printf '%s' "$(_relay_token_decrypt "not-a-token-at-all" "")" | jq -e . >/dev/null 2>&1 && echo no || echo yes)"
+
+# --- 8. 落地三元组派生（_finalize_relay_setup 的新入参） ------------------
+echo '== 生成函数入参 =='
+load advanced_relay.sh _valid_port _valid_ipv4_literal _valid_ipv6_literal _valid_hostname _valid_server_address
+finalize_src=$(sed -n '/^_finalize_relay_setup() {$/,/^}$/p' "$ROOT/advanced_relay.sh")
+[ -n "$finalize_src" ] || { echo "抽取 _finalize_relay_setup 失败" >&2; exit 1; }
+eval "$finalize_src"
+bad_out='{"type":"vless","tag":"TEMP_TAG","server":"","server_port":443}'
+out=$(_finalize_relay_setup "$bad_out" 2>&1); rc=$?
+check_rc "缺少落地地址时被拒绝" 1 "$rc"
+check "报出落地地址或端口无效" "yes" \
+    "$(printf '%s' "$out" | grep -q '落地节点服务器地址或端口无效' && echo yes || echo no)"
+good_out='{"type":"vless","tag":"TEMP_TAG","server":"192.0.2.10","server_port":443,"uuid":"11111111-2222-3333-4444-555555555555"}'
+out=$(_finalize_relay_setup "$good_out" 2>&1)
+# 只传 outbound 就能报出落地三元组，说明 dest_* 确实由函数自己派生。
+check "三元组由 outbound 自身派生" "yes" \
+    "$(printf '%s' "$out" | grep -q '已解析落地节点: vless -> 192.0.2.10:443' && echo yes || echo no)"
 
 printf '\n'
 if [ "$fail" -eq 0 ]; then
