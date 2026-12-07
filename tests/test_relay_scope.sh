@@ -247,6 +247,12 @@ check "旧版裸 outbound 原样返回" "$outbound" "$(_relay_token_outbound "$o
 check "旧版裸 outbound 无凭据编号" "" "$(_relay_token_meta "$outbound" | awk -F'\t' '{print $3}')"
 check "无编号时信封不带 landing" "false" \
     "$(_relay_token_payload "vless-443" "vless" "$outbound" "" "none" | jq -r 'has("landing")')"
+landing_meta=$(_relay_landing_meta "vless-443" "user" "$tok")
+check "落地元信息打包凭据编号" "$tok" "$(printf '%s' "$landing_meta" | jq -r '.token_id')"
+check "落地元信息打包作用域" "user" "$(printf '%s' "$landing_meta" | jq -r '.token_scope')"
+check "落地元信息打包落地节点" "vless-443" "$(printf '%s' "$landing_meta" | jq -r '.landing_inbound')"
+check "落地元信息缺省时为空串" "empty" \
+    "$(printf '%s' "$(_relay_landing_meta "" "" "")" | jq -r 'if (.token_id == "" and .token_scope == "" and .landing_inbound == "") then "empty" else "leak" end')"
 
 bad_id=$(_relay_token_meta '{"token_version":2,"token_id":"../../etc","scope":"user","landing":{"inbound_tag":"vless-443"},"outbound":{}}')
 check "非 12 位十六进制编号被丢弃" "" "$(printf '%s' "$bad_id" | awk -F'\t' '{print $3}')"
@@ -287,10 +293,52 @@ check "恢复 relay_tokens.json 台账" "1" "$(jq -r 'length' "$RELAY_TOKEN_FILE
 _txn_finish "$landing_dir" >/dev/null 2>&1 || true
 check "菜单提供撤销入口" "yes" \
     "$(grep -q '9) _relay_scope_revoke' "$ROOT/advanced_relay.sh" && echo yes || echo no)"
-check "删除链路提示回收凭据" "yes" \
-    "$(grep -q '撤销该凭据以彻底回收权限' "$ROOT/advanced_relay.sh" && echo yes || echo no)"
-check "清空链路提示回收凭据" "yes" \
-    "$(grep -q '逐个撤销' "$ROOT/advanced_relay.sh" && echo yes || echo no)"
+# 删除与清空都必须走同一个提示函数，否则两条路径的文案会各自漂移。
+for fn in _delete_relay _clear_all_relays; do
+    check "${fn} 复用待回收提示" "yes" \
+        "$(sed -n "/^${fn}() {\$/,/^}\$/p" "$ROOT/advanced_relay.sh" | grep -q '_relay_pending_revoke_notice' && echo yes || echo no)"
+done
+notice_fn=$(sed -n '/^_relay_pending_revoke_notice() {/,/^}$/p' "$ROOT/advanced_relay.sh")
+[ -n "$notice_fn" ] || { echo "抽取 _relay_pending_revoke_notice 失败" >&2; exit 1; }
+eval "$notice_fn"
+notice_out=$(_relay_pending_revoke_notice "abcdef123456, 987654fedcba" 2>&1)
+check "提示列出待回收编号" "yes" \
+    "$(printf '%s' "$notice_out" | grep -q 'abcdef123456, 987654fedcba' && echo yes || echo no)"
+check "提示给出 [9] 回收路径" "yes" \
+    "$(printf '%s' "$notice_out" | grep -q '\[9\]' && echo yes || echo no)"
+check "无编号时不输出提示" "" "$(_relay_pending_revoke_notice "" 2>&1)"
+
+# 落地机看不到中转机的台账，回收编号只能由人粘贴过来：解析要吃掉各种分隔符与大小写。
+check "解析逗号分隔编号" "2" \
+    "$(_relay_scope_parse_ids "abcdef123456, 987654fedcba" | wc -l | tr -d ' ')"
+check "解析大写与多余分隔符" "1" \
+    "$(_relay_scope_parse_ids "  ABCDEF123456 ;;" | wc -l | tr -d ' ')"
+check "解析结果统一小写" "abcdef123456" "$(_relay_scope_parse_ids "ABCDEF123456" | head -n 1)"
+check "解析时丢弃非法长度" "" "$(_relay_scope_parse_ids "abc123 deadbeefcafe0011")"
+
+# 中转侧待回收台账：删除链路只改状态，编号不能随链路一起消失。
+ref_fn=$(sed -n '/^_relay_ref_upsert() {/,/^}$/p' "$ROOT/advanced_relay.sh")
+pending_fn=$(sed -n '/^_relay_refs_pending() {/,/^}$/p' "$ROOT/advanced_relay.sh")
+[ -n "$ref_fn" ] && [ -n "$pending_fn" ] || { echo "抽取待回收台账函数失败" >&2; exit 1; }
+eval "$ref_fn"
+eval "$pending_fn"
+RELAY_TOKEN_REF_FILE="$SINGBOX_DIR/relay_token_refs.json"
+rm -f "$RELAY_TOKEN_REF_FILE"
+_relay_ref_upsert "abcdef123456" "测试链路" active >/dev/null 2>&1
+check "创建链路记为 active" "active" "$(jq -r '.abcdef123456.state' "$RELAY_TOKEN_REF_FILE")"
+check "active 不在待回收清单" "" "$(_relay_refs_pending)"
+_relay_ref_upsert "abcdef123456" "测试链路" released >/dev/null 2>&1
+check "删除链路改为 released" "released" "$(jq -r '.abcdef123456.state' "$RELAY_TOKEN_REF_FILE")"
+check "待回收记录保留标签" "测试链路" "$(jq -r '.abcdef123456.label' "$RELAY_TOKEN_REF_FILE")"
+check "待回收清单列出编号" "abcdef123456" "$(_relay_refs_pending | cut -f1)"
+check "待回收清单带释放时间" "yes" \
+    "$([ -n "$(_relay_refs_pending | cut -f3)" ] && echo yes || echo no)"
+_relay_ref_upsert "../../etc" "x" released >/dev/null 2>&1
+check "非法编号不写入台账" "1" "$(jq -r 'length' "$RELAY_TOKEN_REF_FILE")"
+check "菜单提供待回收清单入口" "yes" \
+    "$(grep -q '10) _relay_refs_menu' "$ROOT/advanced_relay.sh" && echo yes || echo no)"
+check "中转事务快照包含 refs" "yes" \
+    "$(grep -q '_txn_snapshot_file "\$dir" refs' "$ROOT/advanced_relay.sh" && echo yes || echo no)"
 check "导入侧解析 Token 信封" "yes" \
     "$(grep -q '_relay_token_meta "\$decoded_json"' "$ROOT/advanced_relay.sh" && echo yes || echo no)"
 

@@ -2,7 +2,7 @@
 
 一套面向 Linux 服务器的 sing-box + Xray 双核心管理脚本，提供节点创建、服务管理、落地/中转、第三方节点导入、端口转发、Argo 隧道和 Clash/Mihomo 配置输出。
 
-当前文档按以下脚本版本整理：`singbox.sh v128`、`advanced_relay.sh v26`、`xray_manager.sh v3.1.5`。
+当前文档按以下脚本版本整理：`singbox.sh v130`、`advanced_relay.sh v28`、`xray_manager.sh v3.1.5`。
 
 > 脚本需要 root 权限。请仅在拥有管理权或明确授权的服务器和网络中使用。
 
@@ -682,3 +682,20 @@ Xray 与 sing-box 使用独立的服务和 JSON 配置，但共享 `/usr/local/e
 - 行为与提示语保持原样，仅把「找不到可执行核心」「无法取得空闲探测端口」这类前置失败统一按 `<名称>失败：…` 前缀输出；`SINGBOXLITE_RELAY_PROBE=0`、`RELAY_PROBE_URL`、`RELAY_PROBE_TRIES` 等开关与默认值不变。
 - `tests/test_relay_chain.sh` 与 `tests/test_warp_outbound.sh` 同步抽取运行器块，并改用 `PROBE_DIR` / `PROBE_PID` 断言清理结果。
 - `advanced_relay.sh` 菜单版本 v26，`singbox.sh` v128。
+
+### v129：中转配置生成函数收口参数
+
+- `_finalize_relay_setup` 原本要七个参数，其中 `dest_type` / `dest_addr` / `dest_port` 在两个调用点都是从 `outbound_json` 自身用同一条 jq 表达式派生的，属纯冗余。现改为 `(outbound_json, landing_meta)` 两参数，三元组在函数内部统一派生并校验，调用方不再各自解析一遍。
+- 凭据编号 / 作用域 / 落地节点 tag 由新增的 `_relay_landing_meta` 打包成单个 JSON 参数，落地侧只维护一条打包路径。
+- 删除单条链路（`[5]`）与清空全部配置（`[7]`）里两段措辞不同的「凭据仍有效，去落地机 [9] 撤销」提示，收敛为 `_relay_pending_revoke_notice`，输出统一为「仍在生效的编号」+「回收方式」两行。
+- 第三方节点导入路径不再单独做一次地址校验，改由 `_finalize_relay_setup` 统一报「落地节点服务器地址或端口无效」。
+- `advanced_relay.sh` 菜单版本 v27，`singbox.sh` v129。
+
+### v130：跨机撤销闭环
+
+- 中转机删除链路原本会把落地侧凭据编号一起删掉，只能在删除当下抄下来。现在新增中转侧台账 `relay_token_refs.json`：创建链路时记 `active`，删除单条（`[5]`）或清空全部（`[7]`）只把状态改成 `released` 并保留编号与节点名，不会随链路一起消失。该文件与 `relay.json`、`relay_links.json` 一样进事务快照，失败回滚会一并还原。
+- 新增菜单 `[10] 中转机：待回收凭据清单`，列出 `released` 的编号、标签（链路节点名）与释放时间，并提供 `[C]` 在确认已回收后清空清单。
+- 落地机 `[9]` 现在支持粘贴批量撤销：输入纯数字仍按序号处理，输入其他内容则从中提取所有 12 位十六进制编号（大小写与分隔符不限），确认后逐个撤销并汇报成功/失败数量。
+- `[5]` / `[7]` 的提示补充「本机 `[10]` 可随时回看清单」。
+- `tests/test_relay_scope.sh` 补充：编号解析（混合分隔符、大写、非法串）、待回收台账 `active → released` 状态流转与清单过滤、`[10]` 菜单入口。
+- `advanced_relay.sh` 菜单版本 v28，`singbox.sh` v130。
