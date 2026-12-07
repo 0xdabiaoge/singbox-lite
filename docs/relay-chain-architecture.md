@@ -131,11 +131,14 @@
   - `strict`：证书能被系统 CA 链验出（伪装站 ACME / 用户自带公网证书）→ 生成的配置里**不写** `insecure` / `skip-cert-verify`，客户端真校验身份；
   - `insecure`：自签或读不到证书 → 保留跳过校验，并向操作者说明原因与改法。
 - `_relay_tls_cert_trusted <证书>` 用 `openssl verify -CAfile <系统 CA> -untrusted <证书>` 判定。`-untrusted` 不能省：fullchain 里除叶证书以外的中间证书不会自动参与验证，漏掉它会把 ACME 证书误判成不可信、白退回 `insecure`。系统 CA 包按 `/etc/ssl/certs/ca-certificates.crt` → `/etc/pki/tls/certs/ca-bundle.crt` → `/etc/ssl/cert.pem` 顺序查找，找不到就判为不可信（保守方向）。
-- 落地侧：`_landing_config` 用节点自己的 `tls.certificate_path` 定策略，作为第 6 个参数传给 `_relay_render_landing_outbound`；5 个带 TLS 的落地渲染器用 `_relay_tls_insecure_json` 决定写完不写 `insecure: true`。Reality 与 Shadowsocks 不参与判定。
+- 落地侧：`_landing_config` 用节点自己的 `tls.certificate_path` 定策略，作为第 6 个参数传给 `_relay_render_landing_outbound`；5 个带 TLS 的落地渲染器统一经 `_relay_tls_stamp_outbound`（内部用 `_relay_tls_insecure_json` 解释策略）决定写不写 `insecure: true`。Reality 与 Shadowsocks 不参与判定。
 - 入口侧：`_relay_entry_trusted_cert <SNI>` 先试伪装站证书（`_camouflage_tls_cert_for`，仅集成运行时可调用），再扫 `config.json` / `relay.json` 里同 `server_name` 且证书公网可信的 TLS 节点；命中就复用，复用后策略为 `strict`。都没命中才自签，且自签证书优先带 `subjectAltName`（`-addext`，openssl < 1.1.1 自动退化成不带 SAN 的旧行为）。
+- 三元组解析：`_camouflage_tls_cert_for` 返回「证书/私钥/是否跳过验证」三段，`_relay_entry_trusted_cert` 必须按三段读。只用两个变量读时，bash 会把第三段连同分隔符一起吃进私钥字段，`[ -r "$key" ]` 恒假，复用静默失效、永远退回自签——本地测试用了两段的替身，正好掩盖了这个缺陷，实机验证才发现。测试替身必须与真实签名一致。
 - 入口侧两张表示从**同一份信封**取策略：`_relay_render_entry_inbound` 把 `tls_policy` 写进信封，分享链接据此决定带不带 `insecure=1` / `allow_insecure=1`、`pinSHA256` / `pcs`，Clash 节点据此决定带不带 `skip-cert-verify`。指纹只在 `insecure` 时写——可信证书本就不需要 pin，写死 pin 反而会在证书续期后失效。
 - 复用证书只读不写：`entry_cert` / `entry_key` 与自签目标路径 `cert_path` / `key_path` 分开，失败清理与事务快照仍只操作自签目标，不会删掉伪装站或别的节点的证书。落地侧节点删除时 `singbox.sh` 的 `_safe_remove_main_credential` 会按引用扫描 `config.json` 与 `relay.json`，被复用的证书不会被提前删掉。
 - 未覆盖：策略只描述"证书能不能验"，不替代连通性自检（P0-1）；QUIC 系（Hysteria2 / TUIC / AnyTLS）无法用 `openssl s_client` 探测，入口侧判定只依赖本地证书文件。
+- 名字必须同时匹配：`strict` 只在「证书可验 **且** 证书覆盖客户端实际要用的 SNI」时成立。落地侧用 `_relay_resolve_sni` 得出 SNI 后过 `_relay_tls_cert_matches_name`，不覆盖就退回 `insecure` 并提示改 SNI；入口的配置回查分支也加了同一道判断。少了它，证书可信但域名不符会让出站握手直接失败——改造前至少能连。同理，入口自签分支在生成前先 `rm -f` 目标证书：同名 tag 的旧文件残留会让「本次生成失败」被之后的 `-s` 检查当成成功，静默沿用旧证书。
+- 重复收敛：5 个落地渲染器共用的 `.tls.insecure` 打点、3 个入口 Clash 节点的 `skip-cert-verify`、「仅自签才写指纹」各抽一个函数（`_relay_tls_stamp_outbound` / `_relay_tls_stamp_proxy` / `_relay_tls_pin_param`），策略解释只留一份。
 
 ## 3. 为何目前这样是成立的
 
@@ -204,7 +207,7 @@
 | 2 | P1-2 生成路径测试 | `tests/test_relay_chain.sh`、CI 列表 | 本地 + CI | 已完成（自检路径） |
 | 3 | P0-2 凭据作用域化 | 落地侧 inbound 多用户、Token 增加 `token_id`、`relay_tokens.json` 台账与 `[9]` 撤销 | `tests/test_relay_scope.sh`、版本一致性断言 | 已完成（v25 / v127） |
 | 4 | P1-1 多跳枚举 | `_landing_config` 参数化配置来源 | 双来源枚举 + 生成 Token 的 dry-run | 已完成（v29 / v131） |
-| 5 | P2/P3 技术债 | 渲染器、TLS 策略、UDP 矩阵、Token 格式 | 各自独立测试 | 已完成：P2-1、P2-3、P3-1（v31 / v133）、P2-2（v32 / v134） |
+| 5 | P2/P3 技术债 | 渲染器、TLS 策略、UDP 矩阵、Token 格式 | 各自独立测试 | 已完成：P2-1、P2-3、P3-1（v31 / v133）、P2-2（v32 / v134）；实机验证后的修复与 CI 门禁补齐见 v33 / v135 |
 
 ## 6. 已评估但不采用的替代架构
 
@@ -217,10 +220,11 @@
 
 ## 7. 边界
 
-- 本文结论来自对 `advanced_relay.sh`、`singbox.sh` 启动与校验路径、`tests/` 的静态阅读，**未在 Linux 实机运行**（开发机为 Windows + Git Bash）；因此所有"失败/回滚"描述是代码路径判断，不是实测结果。
+- 本文结论最初来自对 `advanced_relay.sh`、`singbox.sh` 启动与校验路径、`tests/` 的静态阅读；此后在 Debian 13（openssl 3.5.7、sing-box 1.14.6、jq/yq 齐备）上的测试机实跑过一次，覆盖：`tests/test_relay_scope.sh` 全部断言（连跑 3 次）、`_relay_tls_cert_trusted` / `_relay_tls_cert_matches_name` 对真实 Let's Encrypt fullchain 的判定、伪装站证书复用链路（`_camouflage_tls_cert_for` → `_relay_entry_trusted_cert` → 配对校验）、以及用该证书 `sing-box check` + `run` 起一个 Hysteria2 入口。真实客户端过中转、真实落地链路的端到端仍**未**验证，所有"失败/回滚"描述仍是代码路径判断。
+- 实机与本地两次对照暴露两类只在特定环境显形的问题，已记入 2.13：三元组解析（本地替身比真实签名少一段，掩盖了缺陷）与 `printf … | grep -q` 在 `set -o pipefail` 下的 SIGPIPE 竞态（200 次复现 2 次失败），后者已把所有大变量断言改成 here-string。
 - 自检只覆盖"中转机 → 落地机"一跳：入口侧（客户端 → 中转机）的可用性需要真实客户端与公网路径，无法在本机环回自测；这一层继续由分享链接的客户端验收。
 - 自检使用的探测端点是公开可用的 trace 端点，落地出口若被封禁该域名会出现"链路可用但自检失败"的误判；`RELAY_PROBE_URL` 可替换端点，`SINGBOXLITE_RELAY_PROBE=0` 可关闭自检（此时行为回退到本批次之前）。
-- `tests/test_runtime_transactions.sh` 与 `tests/test_caddy_deploy_transaction.sh` 当前不在 CI 列表中，其覆盖的写入路径在 CI 上不构成门禁。
+- `tests/test_runtime_transactions.sh` 与 `tests/test_caddy_deploy_transaction.sh` 已补进 CI 的 `bash -n` 列表与执行列表（v33 / v135），其覆盖的写入路径现在是门禁的一部分；仍未进 CI 门禁的是交互主流程——`_landing_config` / `_relay_config` 的菜单对话与 Token 粘贴导入没有端到端测试，`tests/test_*` 里只有对 `_menu` 的 grep 断言。
 - 撤销链路与删除链路是两机两步：中转侧删除只清 `relay.json`、`relay_links.json` 与本地证书，落地侧用户需在落地机 `[9]` 撤销；脚本不会（也无法）跨机通知。
 - 多跳枚举只解决"本机既是中转又是落地"的两跳场景：A → B → C 里 B 段入口由本机 `relay.json` 提供，三跳及以上仍需第 5 节的声明式拓扑。
 - ENC3 的往返与分因逻辑在 Linux CI 上实跑；本机（Windows + Git Bash）因原生 openssl 读不到 fd 3，加解密用例按 `uname -s` 跳过，只跑结构与归因分支。旧格式截止日期是脚本内常量，到期后不会自动回退，必须重新生成 Token。

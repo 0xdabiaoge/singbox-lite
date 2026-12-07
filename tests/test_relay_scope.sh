@@ -271,18 +271,18 @@ check "未知作用域被清空" "" "$(printf '%s' "$bad_scope" | awk -F'\t' '{p
 echo '== 生成流程结构 =='
 landing=$(sed -n '/^_landing_config() {$/,/^}$/p' "$ROOT/advanced_relay.sh")
 [ -n "$landing" ] || { echo "抽取 _landing_config 失败" >&2; exit 1; }
-bind_line=$(printf '%s\n' "$landing" | grep -n '_relay_scope_bind "\$selected_node"' | head -n 1 | cut -d: -f1)
-payload_line=$(printf '%s\n' "$landing" | grep -n '_relay_token_payload' | head -n 1 | cut -d: -f1)
-encrypt_line=$(printf '%s\n' "$landing" | grep -n '_relay_token_encrypt' | head -n 1 | cut -d: -f1)
+bind_line=$(grep -n '_relay_scope_bind "\$selected_node"' <<< "$landing" | head -n 1 | cut -d: -f1)
+payload_line=$(grep -n '_relay_token_payload' <<< "$landing" | head -n 1 | cut -d: -f1)
+encrypt_line=$(grep -n '_relay_token_encrypt' <<< "$landing" | head -n 1 | cut -d: -f1)
 check "生成 Token 前先绑定专属凭据" "yes" \
     "$([ -n "$bind_line" ] && [ -n "$payload_line" ] && [ "${bind_line:-0}" -lt "${payload_line:-0}" ] && echo yes || echo no)"
 check "加密的是信封而不是裸 outbound" "yes" \
     "$([ -n "$payload_line" ] && [ -n "$encrypt_line" ] && [ "${payload_line:-0}" -lt "${encrypt_line:-0}" ] && echo yes || echo no)"
 check "绑定失败时不生成 Token" "yes" \
-    "$(printf '%s\n' "$landing" | grep -q '本次不生成 Token' && echo yes || echo no)"
+    "$(grep -q '本次不生成 Token' <<< "$landing" && echo yes || echo no)"
 
 unbind_rc=$(sed -n '/^_relay_scope_unbind() {/,/^}$/p' "$ROOT/advanced_relay.sh")
-check "撤销失败走回滚" "yes" "$(printf '%s\n' "$unbind_rc" | grep -q '_txn_rollback' && echo yes || echo no)"
+check "撤销失败走回滚" "yes" "$(grep -q '_txn_rollback' <<< "$unbind_rc" && echo yes || echo no)"
 
 # landing 类型快照是新增分支，必须真跑一次恢复，而不是断言源码里有这行字。
 seed_vless
@@ -501,7 +501,7 @@ check "恢复 relay.json 的 inbound" "1" "$(jq -r '.inbounds | length' "$RELAY_
 _txn_finish "$relay_dir" >/dev/null 2>&1 || true
 
 check "生成 Token 时把来源传给绑定" "yes" \
-    "$(printf '%s\n' "$landing" | grep -q '_relay_scope_bind "\$selected_node" "\$tag" "\$scope_user_json" "\$token_id" "\$node_source"' && echo yes || echo no)"
+    "$(grep -q '_relay_scope_bind "\$selected_node" "\$tag" "\$scope_user_json" "\$token_id" "\$node_source"' <<< "$landing" && echo yes || echo no)"
 
 # --- 10. UDP 兼容矩阵 ----------------------------------------------------
 echo '== UDP 兼容矩阵 =='
@@ -522,7 +522,7 @@ check "TUIC 入口 + VLESS 落地提示可直通" "yes" \
 check "SS 入口 + SS 落地无输出" "" "$(_relay_udp_matrix shadowsocks shadowsocks)"
 check "https 落地同样告警" "warn" "$(_relay_udp_matrix tuic https | head -n 1 | cut -f1)"
 check "选择入口后调用矩阵" "yes" \
-    "$(printf '%s\n' "$finalize_src" | grep -q '_relay_udp_matrix_print "\$relay_type" "\$dest_label"' && echo yes || echo no)"
+    "$(grep -q '_relay_udp_matrix_print "\$relay_type" "\$dest_label"' <<< "$finalize_src" && echo yes || echo no)"
 
 # --- 11. 协议渲染器 ------------------------------------------------------
 # 三种表示（落地 outbound / 入口 inbound+链接 / Clash proxy）由同一批渲染器产出：
@@ -684,11 +684,11 @@ check_rc "未知入口协议不产出 Clash 节点" 1 "$rc"
 
 # 结构约束：两处调用点都必须走渲染器，不再各自维护一份协议 case。
 check "落地机改调渲染器" "yes" \
-    "$(printf '%s\n' "$landing" | grep -q '_relay_render_landing_outbound' && echo yes || echo no)"
+    "$(grep -q '_relay_render_landing_outbound' <<< "$landing" && echo yes || echo no)"
 check "落地机不再逐协议回查 clash" "0" \
     "$(printf '%s\n' "$landing" | grep -c 'select(.port ==' || true)"
 check "入口侧改调渲染器" "yes" \
-    "$(printf '%s\n' "$finalize_src" | grep -q '_relay_render_entry_inbound' && echo yes || echo no)"
+    "$(grep -q '_relay_render_entry_inbound' <<< "$finalize_src" && echo yes || echo no)"
 check "入口侧不再逐协议拼分享链接" "0" \
     "$(printf '%s\n' "$finalize_src" | grep -c 'vless://' || true)"
 
@@ -709,9 +709,22 @@ check "insecure 转 jq 布尔" "true" "$(_relay_tls_insecure_json insecure)"
 check "未知策略按 insecure 处理" "true" "$(_relay_tls_insecure_json bogus)"
 
 # 自签证书走真实 openssl 判定：验不出就必须落到 insecure。
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=www.example.com" \
-    -addext "subjectAltName=DNS:www.example.com" \
+# 证书参数走配置文件而不是 -subj/-addext：MSYS 会改写以 / 开头的参数，而生成失败时
+# 「文件不存在 = 不可信」会让后面的断言空过，所以先显式断言文件真的生成出来。
+cat > "$WORK/self.cnf" <<'EOF'
+[req]
+distinguished_name = dn
+x509_extensions = v3
+prompt = no
+[dn]
+CN = www.example.com
+[v3]
+subjectAltName = DNS:www.example.com
+EOF
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -config "$WORK/self.cnf" \
     -keyout "$WORK/self.key" -out "$WORK/self.pem" >/dev/null 2>&1
+check "测试用自签证书已生成" "yes" \
+    "$([ -s "$WORK/self.pem" ] && [ -s "$WORK/self.key" ] && echo yes || echo no)"
 # 上面覆盖了 _relay_tls_cert_trusted，这里重新 source 一份真实实现再判定。
 check "自签证书判为 insecure" "insecure" \
     "$( ( . "$WORK/tls.sh"; _relay_tls_policy_for_cert "$WORK/self.pem" ) )"
@@ -734,6 +747,12 @@ check "insecure 策略写回 true" "true" \
     "$(_relay_render_landing_outbound "$node_tuic" "192.0.2.10" 6000 main "" insecure | jq -r '.tls.insecure')"
 check "insecure 策略写回 Trojan TLS" "true" \
     "$(_relay_render_landing_outbound "$node_trojan" "192.0.2.10" 9443 main "" insecure | jq -r '.tls.insecure')"
+check "insecure 策略写回 Hysteria2 TLS" "true" \
+    "$(_relay_render_landing_outbound "$node_hy2" "192.0.2.10" 5000 main "" insecure | jq -r '.tls.insecure')"
+check "insecure 策略写回 AnyTLS TLS" "true" \
+    "$(_relay_render_landing_outbound "$node_anytls" "192.0.2.10" 7000 main "" insecure | jq -r '.tls.insecure')"
+check "insecure 策略写回 VLESS TLS" "true" \
+    "$(_relay_render_landing_outbound "$node_ws" "192.0.2.10" 8443 main "" insecure | jq -r '.tls.insecure')"
 
 # 入口侧：链接与 Clash 节点从同一份信封取策略，只有 insecure 才写跳过校验与指纹。
 env_hy2_strict=$(_relay_render_entry_inbound hysteria2 hy2-in-24000 24000 www.example.com \
@@ -764,12 +783,16 @@ check "AnyTLS strict Clash 节点不跳过校验" "null" \
 
 # 入口证书复用：伪装站证书优先，其次配置里同 SNI 的可信证书。
 _relay_tls_cert_matches_name() { [ "${2:-}" = "www.example.com" ]; }
-_camouflage_tls_cert_for() { printf '%s\t%s\n' "$WORK/trusted.pem" "$WORK/camouflage.key"; }
+# 必须与 singbox.sh 的真实签名一致（证书/私钥/是否跳过验证 三元组）：替身少一段会掩盖
+# 「只读两个变量把第三段吃进私钥字段」这种缺陷。
+_camouflage_tls_cert_for() { printf '%s\t%s\t%s\n' "$WORK/trusted.pem" "$WORK/camouflage.key" "false"; }
 : > "$WORK/camouflage.key"
 check "优先复用伪装站证书" "$WORK/trusted.pem" \
     "$(_relay_entry_trusted_cert www.example.com | cut -f1)"
 check "同时返回配套私钥" "$WORK/camouflage.key" \
     "$(_relay_entry_trusted_cert www.example.com | cut -f2)"
+check "复用结果只有证书与私钥两段" "2" \
+    "$(_relay_entry_trusted_cert www.example.com | awk -F'\t' '{print NF}')"
 
 unset -f _camouflage_tls_cert_for
 : > "$WORK/node.key"
@@ -781,10 +804,19 @@ check "伪装站无证书时回落到配置回查" "$WORK/trusted.pem" \
     "$(_relay_entry_trusted_cert www.example.com | cut -f1)"
 check "SNI 不匹配时不复用" "" "$(_relay_entry_trusted_cert no-such.example.org)"
 
+# 证书可信但名字不覆盖 SNI 时同样不能复用：否则会得出「验不过的 strict」。
+_relay_tls_cert_matches_name() { return 1; }
+check "证书名字对不上时不复用" "" "$(_relay_entry_trusted_cert www.example.com)"
+_relay_tls_cert_matches_name() { [ "${2:-}" = "www.example.com" ]; }
+
 check "落地机按证书定策略" "yes" \
-    "$(printf '%s\n' "$landing" | grep -q '_relay_tls_policy_for_cert' && echo yes || echo no)"
+    "$(grep -q '_relay_tls_policy_for_cert' <<< "$landing" && echo yes || echo no)"
+
+# 落地侧的结构约束：strict 之前必须确认证书覆盖实际 SNI，否则出站会静默握手失败。
+check "落地侧 strict 前校验证书覆盖 SNI" "yes" \
+    "$(grep -q '_relay_tls_cert_matches_name' <<< "$landing" && echo yes || echo no)"
 check "入口侧复用可信证书" "yes" \
-    "$(printf '%s\n' "$finalize_src" | grep -q '_relay_entry_trusted_cert' && echo yes || echo no)"
+    "$(grep -q '_relay_entry_trusted_cert' <<< "$finalize_src" && echo yes || echo no)"
 printf '\n'
 if [ "$fail" -eq 0 ]; then
     echo "全部通过"

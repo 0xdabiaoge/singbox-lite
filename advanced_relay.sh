@@ -2553,12 +2553,22 @@ _landing_config() {
 
     # --- 全协议出站(Outbound) 构造：协议差异全部收敛在 _relay_render_landing_* ---
     # TLS 身份校验按落地证书的真实来源决定：公网可信就真校验，自签才跳过并说明原因。
-    local tls_policy="insecure" landing_cert=""
+    local tls_policy="insecure" landing_cert="" landing_sni="" policy_noted=""
     landing_cert=$(printf '%s' "$selected_node" | jq -r '.tls.certificate_path // ""' 2>/dev/null | tr -d '\r')
     if printf '%s' "$selected_node" | jq -e '.tls.enabled == true' >/dev/null 2>&1 \
         && ! printf '%s' "$selected_node" | jq -e '.tls.reality.enabled == true' >/dev/null 2>&1; then
         tls_policy=$(_relay_tls_policy_for_cert "$landing_cert")
-        _relay_tls_policy_notice "$tls_policy" "落地节点 ${tag} "
+        # 证书可信但名字不覆盖客户端实际要用的 SNI 时，strict 会让握手直接失败；
+        # 只有真能验过才收紧，否则退回跳过校验并把改法说清楚。
+        if [ "$tls_policy" = "strict" ]; then
+            landing_sni=$(_relay_resolve_sni "$selected_node" "$port")
+            if [ -n "$landing_sni" ] && ! _relay_tls_cert_matches_name "$landing_cert" "$landing_sni"; then
+                tls_policy="insecure"
+                policy_noted=1
+                _warn "落地节点 ${tag} 的证书不覆盖 ${landing_sni}：本次仍跳过证书校验；把 SNI 改成证书域名才能启用严格校验。"
+            fi
+        fi
+        [ -n "$policy_noted" ] || _relay_tls_policy_notice "$tls_policy" "落地节点 ${tag} "
     fi
     _info "正在构造全协议中转 Token..."
     local outbound_json=""
@@ -2657,6 +2667,36 @@ _relay_tls_insecure_json() { # 策略 -> true|false（供 jq --argjson 使用）
     fi
 }
 
+# 5 个带 TLS 的落地渲染器只差一个 insecure 键：策略解释留在这里，不让同一段 jq 复制 5 份。
+_relay_tls_stamp_outbound() { # outbound JSON 策略 -> strict 原样返回，insecure 补 .tls.insecure
+    local out="${1:-}" policy="${2:-insecure}"
+    [ -n "$out" ] || return 1
+    if [ "$(_relay_tls_insecure_json "$policy")" = "false" ]; then
+        printf '%s' "$out"
+        return 0
+    fi
+    printf '%s' "$out" | jq '.tls.insecure = true'
+}
+
+# 入口 Clash 节点同理：信封给出 true 才写 skip-cert-verify。
+_relay_tls_stamp_proxy() { # clash proxy JSON true|false
+    local out="${1:-}" insecure="${2:-true}"
+    [ -n "$out" ] || return 1
+    if [ "$insecure" = "true" ]; then
+        printf '%s' "$out" | jq '.["skip-cert-verify"] = true'
+    else
+        printf '%s' "$out"
+    fi
+}
+
+# 只有自签证书才写指纹：可信证书写死 pin 会在续期后失效。
+_relay_tls_pin_param() { # 证书 参数名 -> "&<名>=<指纹>"；取不到指纹时输出空
+    local cert="${1:-}" name="${2:-pinSHA256}" pcs=""
+    pcs=$(_cert_sha256_hex "$cert" 2>/dev/null) || return 0
+    [ -n "$pcs" ] || return 0
+    printf '&%s=%s' "$name" "$pcs"
+}
+
 _relay_tls_policy_notice() { # 策略 对象描述
     if [ "${1:-insecure}" = "strict" ]; then
         _info "${2:-}证书公网可信，客户端会校验证书身份（不再跳过验证）。"
@@ -2668,12 +2708,14 @@ _relay_tls_policy_notice() { # 策略 对象描述
 # 入口证书优先复用本机已有的公网可信证书：伪装站的 ACME 证书最省事，其次是同一个 SNI
 # 上已有的 TLS 节点。复用失败才自签——自签只能让客户端跳过校验。
 _relay_entry_trusted_cert() { # SNI -> "<cert>\t<key>"（仅返回系统 CA 可验证且覆盖该名字的证书）
-    local sni="${1:-}" pair="" cert="" key="" cfg="" path="" keypath=""
+    local sni="${1:-}" pair="" cert="" key="" rest="" cfg="" path="" keypath=""
     [ -n "$sni" ] || return 1
     if declare -f _camouflage_tls_cert_for >/dev/null 2>&1; then
         pair=$(_camouflage_tls_cert_for "$sni" 2>/dev/null) || pair=""
         if [ -n "$pair" ]; then
-            IFS=$'\t' read -r cert key <<< "$pair"
+            # _camouflage_tls_cert_for 返回「证书/私钥/是否跳过验证」三元组；只读两个变量会把
+            # 私钥字段连上第三段，[-r] 必然失败，复用永远落空并静默退回自签。
+            IFS=$'\t' read -r cert key rest <<< "$pair"
             if [ -n "$cert" ] && [ -n "$key" ] && [ -r "$key" ] \
                 && _relay_tls_cert_trusted "$cert" && _relay_tls_cert_matches_name "$cert" "$sni"; then
                 printf '%s\t%s\n' "$cert" "$key"
@@ -2688,6 +2730,8 @@ _relay_entry_trusted_cert() { # SNI -> "<cert>\t<key>"（仅返回系统 CA 可�
         while IFS=$'\t' read -r path keypath; do
             [ -n "$path" ] && [ -n "$keypath" ] && [ -r "$keypath" ] || continue
             _relay_tls_cert_trusted "$path" || continue
+            # 证书可信但名字对不上，strict 照样握手失败；复用必须同时满足两条。
+            _relay_tls_cert_matches_name "$path" "$sni" || continue
             printf '%s\t%s\n' "$path" "$keypath"
             return 0
         done < <(jq -r --arg sni "$sni" '
@@ -2795,8 +2839,8 @@ _relay_render_landing_vless() { # inbound JSON 连接地址 端口 来源 tag [T
                 '.tls = {enabled:true, server_name:$sni, utls:$utls, reality:{enabled:true, public_key:$pbk, short_id:$sid}}') || return 1
         else
             out=$(printf '%s' "$out" | jq --arg sni "$sni" --argjson utls "$utls" \
-                --argjson insecure "$(_relay_tls_insecure_json "$tls_policy")" \
-                '.tls = {enabled:true, server_name:$sni, utls:$utls} | if $insecure then .tls.insecure = true else . end') || return 1
+                '.tls = {enabled:true, server_name:$sni, utls:$utls}') || return 1
+            out=$(_relay_tls_stamp_outbound "$out" "$tls_policy") || return 1
         fi
     fi
     _relay_render_landing_ws "$out" "$node" "$port" "$sni"
@@ -2820,8 +2864,8 @@ _relay_render_landing_trojan() { # inbound JSON 连接地址 端口 [TLS 策略]
         '{"type":"trojan","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"password":$pw}') || return 1
     if printf '%s' "$node" | jq -e '.tls.enabled == true' >/dev/null 2>&1; then
         sni=$(_relay_resolve_sni "$node" "$port")
-        out=$(printf '%s' "$out" | jq --arg sni "$sni" --argjson insecure "$(_relay_tls_insecure_json "$tls_policy")" \
-            '.tls = {enabled:true, server_name:$sni} | if $insecure then .tls.insecure = true else . end') || return 1
+        out=$(printf '%s' "$out" | jq --arg sni "$sni" '.tls = {enabled:true, server_name:$sni}') || return 1
+        out=$(_relay_tls_stamp_outbound "$out" "$tls_policy") || return 1
     fi
     _relay_render_landing_ws "$out" "$node" "$port" "$sni"
 }
@@ -2835,8 +2879,8 @@ _relay_render_landing_hysteria2() { # inbound JSON 连接地址 端口 [TLS 策�
     obfs_type=$(printf '%s' "$node" | jq -r '.obfs.type // ""' 2>/dev/null)
     obfs_pw=$(printf '%s' "$node" | jq -r '.obfs.password // ""' 2>/dev/null)
     out=$(jq -n --arg ip "$addr" --arg p "$port" --arg pw "$password" --arg sni "$sni" \
-        --argjson insecure "$(_relay_tls_insecure_json "$tls_policy")" \
-        '{"type":"hysteria2","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"password":$pw,"tls":{"enabled":true,"server_name":$sni,"alpn":["h3"]}} | if $insecure then .tls.insecure = true else . end') || return 1
+        '{"type":"hysteria2","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"password":$pw,"tls":{"enabled":true,"server_name":$sni,"alpn":["h3"]}}') || return 1
+    out=$(_relay_tls_stamp_outbound "$out" "$tls_policy") || return 1
     if [ -n "$obfs_type" ] && [ -n "$obfs_pw" ]; then
         out=$(printf '%s' "$out" | jq --arg ot "$obfs_type" --arg op "$obfs_pw" '.obfs = {type:$ot, password:$op}') || return 1
     fi
@@ -2844,25 +2888,25 @@ _relay_render_landing_hysteria2() { # inbound JSON 连接地址 端口 [TLS 策�
 }
 
 _relay_render_landing_tuic() { # inbound JSON 连接地址 端口 [TLS 策略]
-    local node="${1:-}" addr="${2:-}" port="${3:-}" tls_policy="${4:-insecure}" uuid="" password="" sni="" cc=""
+    local node="${1:-}" addr="${2:-}" port="${3:-}" tls_policy="${4:-insecure}" uuid="" password="" sni="" cc="" out=""
     uuid=$(printf '%s' "$node" | jq -r '.users[0].uuid // ""' 2>/dev/null)
     password=$(printf '%s' "$node" | jq -r '.users[0].password // ""' 2>/dev/null)
     [ -n "$uuid" ] || return 1
     sni=$(_relay_resolve_sni "$node" "$port")
     cc=$(printf '%s' "$node" | jq -r '.congestion_control // "bbr"' 2>/dev/null)
-    jq -n --arg ip "$addr" --arg p "$port" --arg u "$uuid" --arg pw "$password" --arg sni "$sni" --arg cc "$cc" \
-        --argjson insecure "$(_relay_tls_insecure_json "$tls_policy")" \
-        '{"type":"tuic","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"uuid":$u,"password":$pw,"congestion_control":$cc,"tls":{"enabled":true,"server_name":$sni,"alpn":["h3"]}} | if $insecure then .tls.insecure = true else . end'
+    out=$(jq -n --arg ip "$addr" --arg p "$port" --arg u "$uuid" --arg pw "$password" --arg sni "$sni" --arg cc "$cc" \
+        '{"type":"tuic","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"uuid":$u,"password":$pw,"congestion_control":$cc,"tls":{"enabled":true,"server_name":$sni,"alpn":["h3"]}}') || return 1
+    _relay_tls_stamp_outbound "$out" "$tls_policy"
 }
 
 _relay_render_landing_anytls() { # inbound JSON 连接地址 端口 [TLS 策略]
-    local node="${1:-}" addr="${2:-}" port="${3:-}" tls_policy="${4:-insecure}" password="" sni=""
+    local node="${1:-}" addr="${2:-}" port="${3:-}" tls_policy="${4:-insecure}" password="" sni="" out=""
     password=$(printf '%s' "$node" | jq -r '.users[0].password // ""' 2>/dev/null)
     [ -n "$password" ] || return 1
     sni=$(_relay_resolve_sni "$node" "$port")
-    jq -n --arg ip "$addr" --arg p "$port" --arg pw "$password" --arg sni "$sni" \
-        --argjson insecure "$(_relay_tls_insecure_json "$tls_policy")" \
-        '{"type":"anytls","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"password":$pw,"tls":{"enabled":true,"server_name":$sni}} | if $insecure then .tls.insecure = true else . end'
+    out=$(jq -n --arg ip "$addr" --arg p "$port" --arg pw "$password" --arg sni "$sni" \
+        '{"type":"anytls","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"password":$pw,"tls":{"enabled":true,"server_name":$sni}}') || return 1
+    _relay_tls_stamp_outbound "$out" "$tls_policy"
 }
 
 # 入口侧两种表示共用同一份凭据：先出 inbound 与分享链接，再由同一份信封推 Clash proxy，
@@ -2870,9 +2914,9 @@ _relay_render_landing_anytls() { # inbound JSON 连接地址 端口 [TLS 策略]
 _relay_render_entry_inbound() { # 入口协议 tag 端口 SNI 证书 私钥 连接地址 节点名 [obfs口令] [跳跃范围] [TLS 策略]
     local proto="${1:-}" tag="${2:-}" port="${3:-}" sni="${4:-}" cert="${5:-}" key="${6:-}"
     local link_ip="${7:-}" name="${8:-}" obfs="${9:-}" hop="${10:-}" tls_policy="${11:-insecure}"
-    # cert_pcs/pin_param 由 Hysteria2 与 AnyTLS 共用，必须在这里统一声明为 local，
+    # pin_param 由 Hysteria2 与 AnyTLS 共用，必须在这里统一声明为 local，
     # 否则从 AnyTLS 分支赋值时会漏成全局变量。
-    local inbound="" link="" extra='{}' cert_pcs="" pin_param=""
+    local inbound="" link="" extra='{}' pin_param=""
     case "$proto" in
         vless-reality)
             local uuid="" pk="" pbk="" sid="" keypair="" flow="xtls-rprx-vision"
@@ -2888,14 +2932,13 @@ _relay_render_entry_inbound() { # 入口协议 tag 端口 SNI 证书 私钥 连�
             extra=$(jq -cn --arg pbk "$pbk" '{public_key:$pbk}')
             ;;
         hysteria2)
-            local password="" obfs_param="" hop_param="" pin_param="" cert_pcs="" insecure_param=""
+            local password="" obfs_param="" hop_param="" pin_param="" insecure_param=""
             password=$("$SINGBOX_BIN" generate rand --hex 16) || return 1
             [ -n "$obfs" ] && obfs_param="&obfs=salamander&obfs-password=$(_url_encode "$obfs")"
             [ -n "$hop" ] && hop_param="&mport=${hop}"
             if [ "$tls_policy" = "insecure" ]; then
                 insecure_param="&insecure=1"
-                cert_pcs=$(_cert_sha256_hex "$cert" 2>/dev/null)
-                [ -n "$cert_pcs" ] && pin_param="&pinSHA256=${cert_pcs}"
+                pin_param=$(_relay_tls_pin_param "$cert" pinSHA256)
             fi
             inbound=$(jq -n --arg t "$tag" --arg p "$port" --arg pw "$password" --arg op "$obfs" \
                 --arg sn "$sni" --arg cert "$cert" --arg key "$key" \
@@ -2924,8 +2967,7 @@ _relay_render_entry_inbound() { # 入口协议 tag 端口 SNI 证书 私钥 连�
             local insecure_param=""
             if [ "$tls_policy" = "insecure" ]; then
                 insecure_param="&insecure=1"
-                cert_pcs=$(_cert_sha256_hex "$cert" 2>/dev/null)
-                [ -n "$cert_pcs" ] && pin_param="&pcs=${cert_pcs}"
+                pin_param=$(_relay_tls_pin_param "$cert" pcs)
             fi
             link="anytls://${password}@${link_ip}:${port}?security=tls&sni=${sni}${insecure_param}&type=tcp${pin_param}#$(_url_encode "$name")"
             ;;
@@ -2947,7 +2989,7 @@ _relay_render_entry_inbound() { # 入口协议 tag 端口 SNI 证书 私钥 连�
 
 _relay_render_entry_proxy() { # 入口协议 入口信封 JSON 连接地址 节点名 -> Clash proxy JSON
     local proto="${1:-}" envelope="${2:-}" server="${3:-}" name="${4:-}"
-    local inbound="" port="" uuid="" password="" sn="" flow="" sid="" pbk="" obfs="" hop="" method="" insecure=""
+    local inbound="" port="" uuid="" password="" sn="" flow="" sid="" pbk="" obfs="" hop="" method="" insecure="" out=""
     inbound=$(printf '%s' "$envelope" | jq -c '.inbound // empty' 2>/dev/null)
     [ -n "$inbound" ] || return 1
     port=$(printf '%s' "$inbound" | jq -r '.listen_port // ""')
@@ -2969,24 +3011,25 @@ _relay_render_entry_proxy() { # 入口协议 入口信封 JSON 连接地址 节�
             sn=$(printf '%s' "$inbound" | jq -r '.tls.server_name // ""')
             obfs=$(printf '%s' "$envelope" | jq -r '.obfs_password // ""')
             hop=$(printf '%s' "$envelope" | jq -r '.port_range // ""')
-            jq -n --arg n "$name" --arg s "$server" --arg p "$port" --arg pw "$password" --arg sn "$sn" \
-                --arg op "$obfs" --arg hop "$hop" --argjson insecure "$insecure" \
-                '{name:$n,type:"hysteria2",server:$s,port:($p|tonumber),password:$pw,sni:$sn,alpn:["h3"]} | if $op != "" then .obfs="salamander" | .["obfs-password"]=$op else . end | if $hop != "" then .ports=$hop else . end | if $insecure then .["skip-cert-verify"] = true else . end'
+            out=$(jq -n --arg n "$name" --arg s "$server" --arg p "$port" --arg pw "$password" --arg sn "$sn" \
+                --arg op "$obfs" --arg hop "$hop" \
+                '{name:$n,type:"hysteria2",server:$s,port:($p|tonumber),password:$pw,sni:$sn,alpn:["h3"]} | if $op != "" then .obfs="salamander" | .["obfs-password"]=$op else . end | if $hop != "" then .ports=$hop else . end') || return 1
+            _relay_tls_stamp_proxy "$out" "$insecure"
             ;;
         tuic)
             uuid=$(printf '%s' "$inbound" | jq -r '.users[0].uuid // ""')
             password=$(printf '%s' "$inbound" | jq -r '.users[0].password // ""')
             sn=$(printf '%s' "$inbound" | jq -r '.tls.server_name // ""')
-            jq -n --arg n "$name" --arg s "$server" --arg p "$port" --arg u "$uuid" --arg pw "$password" --arg sn "$sn" \
-                --argjson insecure "$insecure" \
-                '{name:$n,type:"tuic",server:$s,port:($p|tonumber),uuid:$u,password:$pw,sni:$sn,alpn:["h3"],"udp-relay-mode":"native","congestion-controller":"bbr"} | if $insecure then .["skip-cert-verify"] = true else . end'
+            out=$(jq -n --arg n "$name" --arg s "$server" --arg p "$port" --arg u "$uuid" --arg pw "$password" --arg sn "$sn" \
+                '{name:$n,type:"tuic",server:$s,port:($p|tonumber),uuid:$u,password:$pw,sni:$sn,alpn:["h3"],"udp-relay-mode":"native","congestion-controller":"bbr"}') || return 1
+            _relay_tls_stamp_proxy "$out" "$insecure"
             ;;
         anytls)
             password=$(printf '%s' "$inbound" | jq -r '.users[0].password // ""')
             sn=$(printf '%s' "$inbound" | jq -r '.tls.server_name // ""')
-            jq -n --arg n "$name" --arg s "$server" --arg p "$port" --arg pw "$password" --arg sn "$sn" \
-                --argjson insecure "$insecure" \
-                '{name:$n,type:"anytls",server:$s,port:($p|tonumber),password:$pw,"client-fingerprint":"chrome",udp:true,sni:$sn,alpn:["h2","http/1.1"]} | if $insecure then .["skip-cert-verify"] = true else . end'
+            out=$(jq -n --arg n "$name" --arg s "$server" --arg p "$port" --arg pw "$password" --arg sn "$sn" \
+                '{name:$n,type:"anytls",server:$s,port:($p|tonumber),password:$pw,"client-fingerprint":"chrome",udp:true,sni:$sn,alpn:["h2","http/1.1"]}') || return 1
+            _relay_tls_stamp_proxy "$out" "$insecure"
             ;;
         shadowsocks)
             password=$(printf '%s' "$inbound" | jq -r '.password // ""')
@@ -3208,6 +3251,9 @@ _finalize_relay_setup() {
             tls_policy="strict"
             _info "已复用本机公网可信证书 ${entry_cert}（匹配 ${entrance_sni}），客户端将校验证书身份。"
         else
+            # 同名 tag 的旧证书必须先清掉：本次生成失败时，下面的 -s 检查会静默沿用旧证书，
+            # 客户端 SNI 与旧证书 CN 不符却看不出原因。
+            rm -f -- "$cert_path" "$key_path"
             local san_type="DNS"
             if _valid_ipv4_literal "$entrance_sni" || _valid_ipv6_literal "$entrance_sni"; then
                 san_type="IP"
@@ -5337,7 +5383,7 @@ _menu() {
         echo -e "${CYAN}"
         echo "  ╔═══════════════════════════════════════╗"
         echo "  ║       singbox-lite 进阶转发管理       ║"
-        echo "  ║                (v32)                  ║"
+        echo "  ║                (v33)                  ║"
         echo "  ╚═══════════════════════════════════════╝"
         echo -e "${NC}"
 
