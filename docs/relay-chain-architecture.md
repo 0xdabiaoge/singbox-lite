@@ -85,6 +85,15 @@
 - `[10] 中转机：待回收凭据清单`：只列 `released` 项，输出编号、标签与释放时间；`[C]` 在操作者确认已回收后清空清单（中转机无法自行判断落地侧状态）。
 - `[9]` 批量粘贴：输入纯数字仍按序号处理；其它输入经 `_relay_scope_parse_ids` 提取所有 12 位十六进制编号（大小写与分隔符不限），确认后逐个调用 `_relay_scope_unbind` 并汇报成功/失败数。批量撤销是逐条事务，每条都可能触发一次服务重启。
 
+### 2.9 多跳：落地节点来源枚举
+
+- `_landing_inbound_candidates` 先列 `config.json` 的 inbounds、再列 `relay.json` 的入口；菜单在同一份列表里用 `[主配置]` / `[中转入口]` 标注来源，中转入口额外显示 `relay_links.json` 里的链路名。
+- `_landing_inbound_source <tag>` 按 tag 是否出现在 `relay.json` 判定来源，该结论同时决定凭据写回哪份文件。
+- `VLESS+Reality` 的中转入口在 inbound 里只有 `private_key`，公钥与 shortId 由 `_landing_reality_link_params` 从 `relay_links.json` 的分享链接回查；主配置节点仍读 `metadata.json`。
+- `_relay_scope_bind` / `_relay_scope_unbind` 增加来源参数（`main|relay`），缺省 `main` 以兼容旧调用；台账新增 `config` 字段，旧记录缺该字段按 `main` 处理。
+- `_relay_scope_txn_snapshot <dir> relay` 改为快照 `relay.json` + `relay_tokens.json` 并登记类型 `landing-relay`；`_txn_restore_state` 对应要求 `(relay tokens)`，`relay` 键仍触发恢复后重启。
+- 落地仍不支持 Shadowsocks 根密码型入口的专属用户（该 inbound 没有 `users[]`），此时复用节点自身凭据并给出警告——与主配置节点行为一致。
+
 ## 3. 为何目前这样是成立的
 
 1. **落地侧不被迫改主流程**：Token 仍是"客户端配置 + 凭据"的打包，落地侧的增删改逻辑不为中转单独开口子；P0-2 只在生成 Token 时追加一个专属用户（见 2.7），一台机器可以只当落地、只当中转或兼任。
@@ -108,10 +117,11 @@
 - 验收：导入 Token 后落地侧 inbound 多出一个 `relay-<编号>` 用户；撤销只摘除该用户，直连客户端不受影响；该节点撤销后不再保留任何用户时拒绝执行。
 - 已闭环（v130）：中转侧新增 `relay_token_refs.json` 台账，创建链路记 `active`，删除 / 清空只把状态改为 `released` 并保留编号与链路节点名（该文件与 `relay.json` 同进事务快照）。中转机 `[10]` 随时可回看待回收编号，落地机 `[9]` 支持粘贴编号批量撤销，两机之间仍然不需要任何反向网络通道。残留的语义缺口：中转机无法得知落地机是否已回收，`[10]` 的 `[C]` 由操作者确认后手动清空。详见 2.8。
 
-### P1-1 多跳在 UI 上无法表达
+### P1-1 多跳在 UI 上无法表达（已完成）
 
-- 现状：`_landing_config` 只枚举 `config.json` 的 inbounds，而中转入口写在 `relay.json`，因此 A（入口）→ B（中转）→ C（落地）无法从菜单生成 B 段的 Token。
-- 方案（最小）：把落地节点选择参数化为"来源 `main|relay`"，两份 inbounds 都列出并标注来源；根治方案见第 5 节的声明式拓扑。
+- 现状（改造前）：`_landing_config` 只枚举 `config.json` 的 inbounds，而中转入口写在 `relay.json`，因此 A（入口）→ B（中转）→ C（落地）无法从菜单生成 B 段的 Token。
+- 方案：把落地节点选择参数化为来源 `main|relay`，两份 inbounds 混排并标注 `[主配置]` / `[中转入口]`；凭据绑定与撤销按来源写回对应文件，事务类型新增 `landing-relay`。详见 2.9。
+- 验收：选中 `relay.json` 的入口时专属用户写进 `relay.json` 而非主配置，台账记 `config` 来源，撤销仍只摘该用户；`landing-relay` 快照能恢复 `relay.json`。
 
 ### P1-2 链路生成路径零测试覆盖（自检路径已覆盖）
 
@@ -145,7 +155,7 @@
 | 1 | P0-1 自检 + 失败回滚 | `advanced_relay.sh` 新增 `# --- 中转链路自检 ---` 块，`_finalize_relay_setup` 调用点 | `bash -n`、新增 `tests/test_relay_chain.sh`、现有测试全部通过 | 已完成（v23 / v125） |
 | 2 | P1-2 生成路径测试 | `tests/test_relay_chain.sh`、CI 列表 | 本地 + CI | 已完成（自检路径） |
 | 3 | P0-2 凭据作用域化 | 落地侧 inbound 多用户、Token 增加 `token_id`、`relay_tokens.json` 台账与 `[9]` 撤销 | `tests/test_relay_scope.sh`、版本一致性断言 | 已完成（v25 / v127） |
-| 4 | P1-1 多跳枚举 | `_landing_config` 参数化配置来源 | 双来源枚举 + 生成 Token 的 dry-run | 待排期 |
+| 4 | P1-1 多跳枚举 | `_landing_config` 参数化配置来源 | 双来源枚举 + 生成 Token 的 dry-run | 已完成（v29 / v131） |
 | 5 | P2/P3 技术债 | 渲染器、TLS 策略、UDP 矩阵、Token 格式 | 各自独立测试 | 待排期 |
 
 ## 6. 已评估但不采用的替代架构
@@ -164,3 +174,4 @@
 - 自检使用的探测端点是公开可用的 trace 端点，落地出口若被封禁该域名会出现"链路可用但自检失败"的误判；`RELAY_PROBE_URL` 可替换端点，`SINGBOXLITE_RELAY_PROBE=0` 可关闭自检（此时行为回退到本批次之前）。
 - `tests/test_runtime_transactions.sh` 与 `tests/test_caddy_deploy_transaction.sh` 当前不在 CI 列表中，其覆盖的写入路径在 CI 上不构成门禁。
 - 撤销链路与删除链路是两机两步：中转侧删除只清 `relay.json`、`relay_links.json` 与本地证书，落地侧用户需在落地机 `[9]` 撤销；脚本不会（也无法）跨机通知。
+- 多跳枚举只解决"本机既是中转又是落地"的两跳场景：A → B → C 里 B 段入口由本机 `relay.json` 提供，三跳及以上仍需第 5 节的声明式拓扑。
