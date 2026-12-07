@@ -117,6 +117,14 @@
   - 两侧都支持 UDP → 提示 UDP 可直通。
 - 矩阵只做提示、不阻断创建：落地不支持 UDP 时 TCP 仍然可用，强行拒绝会挡掉只想跑 TCP 的场景。
 
+### 2.12 协议渲染器（`# --- 协议渲染器 ---` 块）
+
+- 三种表示各有一组渲染器：落地侧 `_relay_render_landing_outbound`（6 种协议）；入口侧 `_relay_render_entry_inbound`（5 种，产出 `{inbound, link, public_key, obfs_password, port_range}` 信封）与 `_relay_render_entry_proxy`（5 种，只读信封推 Clash 节点）。
+- 共用查找只留一份：`_relay_clash_lookup <端口> <yq 表达式>` 与 `_relay_resolve_sni <inbound> <端口>`（inbound 自带 → clash.yaml 同端口记录 → `RELAY_DEFAULT_SNI`，默认 `www.amd.com`）。改造前这两段被复制了 6 遍，每处的字段顺序还不一致。
+- 入口侧两张表原本各生成一次凭据（inbound 用 `generate uuid/rand`，Clash 侧再回读 inbound JSON），现在 Clash 侧只读信封，密码不会再出现"链接能用、Clash 配置对不上"的情况。
+- 交互仍留在调用方：Hysteria2 的 salamander 混淆与端口跳跃要先问、还要做 PF 与跳跃范围冲突检测，`_finalize_relay_setup` 问完后把结果作为参数传给渲染器；证书生成同理。
+- 顺带修掉两处：`_landing_config` 里的 `MAIN_CLASH_YAML` 原本硬编码 `/usr/local/etc/sing-box/clash.yaml`，与 `SINGBOX_DIR` 脱钩，改用 `RELAY_CLASH_YAML`；`use_auto_detect` 是只写不读的死变量，已删除。
+
 ## 3. 为何目前这样是成立的
 
 1. **落地侧不被迫改主流程**：Token 仍是"客户端配置 + 凭据"的打包，落地侧的增删改逻辑不为中转单独开口子；P0-2 只在生成 Token 时追加一个专属用户（见 2.7），一台机器可以只当落地、只当中转或兼任。
@@ -151,10 +159,11 @@
 - 现状：`tests/` 覆盖了事务、端口转发、删除、改端口、WARP、Caddy、核心更新，但 `_landing_config` / `_finalize_relay_setup` / `_relay_config` 与新增自检均无自动化覆盖——这是全仓最复杂的生成路径。
 - 方案：以替身 `sing-box`/`curl` 驱动自检，断言探针配置结构（入口仅环回 socks、outbound 唯一且为该落地 tag、`route.final` 指向它、无 `direct` 兜底）、成功/失败/关闭开关三条路径，以及 `_finalize_relay_setup` 中"自检先于提交"的结构约束。已落地为 `tests/test_relay_chain.sh` 并接入 CI；`_landing_config` / `_relay_config` 的交互流程仍未覆盖。
 
-### P2-1 协议模型未模板化
+### P2-1 协议模型未模板化（已完成）
 
-- 现状：5 种入口 × 3 份表示（inbound/分享链接/Clash proxy）+ 6 种落地类型，全部写在 `_finalize_relay_setup` 与 `_landing_config` 的 `case` 里；SNI 兜底与"按端口回查 clash.yaml"的片段重复多次，新增协议要改四处（含 `_validate_imported_outbound` 的模式表）。
-- 方案：每种协议一个 `_relay_render_*`，或"字段映射表 + 渲染器"，使新增协议只改一处并可单测。
+- 现状（改造前）：5 种入口 × 3 份表示（inbound/分享链接/Clash proxy）+ 6 种落地类型，全部写在 `_finalize_relay_setup` 与 `_landing_config` 的 `case` 里；SNI 兜底与"按端口回查 clash.yaml"的片段被复制 6 遍，新增协议要同时改三处。
+- 方案：按 `_relay_render_*` 抽渲染器——落地侧一种协议一个函数，入口侧分「inbound + 分享链接」与「Clash proxy」两组，两者用同一个信封传递凭据；共用的 clash 回查与 SNI 兜底各留一个函数。详见 2.12。
+- 验收：`tests/test_relay_scope.sh` 断言 6 种落地 outbound 的关键字段、5 种入口的 inbound/链接/Clash 三者凭据一致、SNI 与 WS Host 的 clash 回退、未知协议返回非零；两处调用点不再出现逐协议的 `select(.port ==` 与 `vless://` 拼接。
 
 ### P2-2 中转入口与落地侧 TLS 材料策略不一致
 
@@ -181,7 +190,7 @@
 | 2 | P1-2 生成路径测试 | `tests/test_relay_chain.sh`、CI 列表 | 本地 + CI | 已完成（自检路径） |
 | 3 | P0-2 凭据作用域化 | 落地侧 inbound 多用户、Token 增加 `token_id`、`relay_tokens.json` 台账与 `[9]` 撤销 | `tests/test_relay_scope.sh`、版本一致性断言 | 已完成（v25 / v127） |
 | 4 | P1-1 多跳枚举 | `_landing_config` 参数化配置来源 | 双来源枚举 + 生成 Token 的 dry-run | 已完成（v29 / v131） |
-| 5 | P2/P3 技术债 | 渲染器、TLS 策略、UDP 矩阵、Token 格式 | 各自独立测试 | 部分完成：P2-3、P3-1（v30 / v132）；P2-1、P2-2 待排期 |
+| 5 | P2/P3 技术债 | 渲染器、TLS 策略、UDP 矩阵、Token 格式 | 各自独立测试 | 部分完成：P2-1、P2-3、P3-1（v31 / v133）；P2-2 待排期 |
 
 ## 6. 已评估但不采用的替代架构
 
@@ -201,3 +210,4 @@
 - 撤销链路与删除链路是两机两步：中转侧删除只清 `relay.json`、`relay_links.json` 与本地证书，落地侧用户需在落地机 `[9]` 撤销；脚本不会（也无法）跨机通知。
 - 多跳枚举只解决"本机既是中转又是落地"的两跳场景：A → B → C 里 B 段入口由本机 `relay.json` 提供，三跳及以上仍需第 5 节的声明式拓扑。
 - ENC3 的往返与分因逻辑在 Linux CI 上实跑；本机（Windows + Git Bash）因原生 openssl 读不到 fd 3，加解密用例按 `uname -s` 跳过，只跑结构与归因分支。旧格式截止日期是脚本内常量，到期后不会自动回退，必须重新生成 Token。
+- 协议渲染器只收敛"字段拼装"：Hysteria2 的混淆/跳跃与证书生成仍留在 `_finalize_relay_setup`，因为它们需要终端输入与 PF/跳跃冲突检测。`_validate_imported_outbound` 的模式表（`vless-tcp`、`ss-2022-*`、`socks5-*` 等）面向第三方导入格式，与 Token 渲染器的协议集合不是同一维度，本轮未合表。
