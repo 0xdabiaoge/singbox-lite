@@ -14,7 +14,7 @@ RED='' GREEN='' YELLOW='' CYAN='' NC=''
 
 # 假 ip：模拟单网卡挂多个 IPv4 与多个 IPv6，并混入私网、CGNAT、链路本地、
 # ULA、temporary 与 deprecated 地址，用于验证过滤规则而不是复制实现
-mkdir -p "$WORK/bin" "$WORK/bin-single"
+mkdir -p "$WORK/bin" "$WORK/bin-single" "$WORK/empty-bin"
 cat > "$WORK/bin/ip" <<'FAKE_IP'
 #!/usr/bin/env bash
 family=""
@@ -108,7 +108,7 @@ check "私网 / CGNAT / 链路本地 / ULA / temporary / deprecated 全部排除
     "0" \
     "$(_local_global_addrs | grep -cE '^(127\.|10\.|192\.168\.|169\.254\.|100\.(6[4-9]|[7-9][0-9]|1[0-2][0-9])\.|172\.(1[6-9]|2[0-9]|3[01])\.|fe80|fd|::1$|2001:db8::1[12]$)' || true)"
 check "没有 ip 命令时枚举为空" "" \
-    "$(PATH=/usr/bin:/bin _local_global_addrs 2>/dev/null)"
+    "$(PATH="$WORK/empty-bin" _local_global_addrs 2>/dev/null)"
 
 echo "== 候选列表与出网标记 =="
 STUB_V4="203.0.113.10"; STUB_V6="2001:db8::10"
