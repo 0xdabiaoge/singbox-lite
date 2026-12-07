@@ -1,7 +1,7 @@
 # 中转链路实现说明与改进路线
 
-> 范围：`advanced_relay.sh`（主菜单 `[18]` 进阶转发），对应脚本版本 v28（P0-1 / P0-2 落地后）。
-> 行号基准：本分支（`singbox.sh` v130），行号会随改动漂移，检索时以**函数名 + `# ---` 锚点**为准。
+> 范围：`advanced_relay.sh`（主菜单 `[18]` 进阶转发），对应脚本版本 v34（入口复用与地址选择同步落地后）。
+> 行号基准：本分支（`singbox.sh` v136），行号会随改动漂移，检索时以**函数名 + `# ---` 锚点**为准。
 > 本文是实现与设计记录，用于改造评审；面向用户的操作说明见 README 的「落地与中转」「端口转发」。
 
 ## 1. 一句话结论
@@ -44,12 +44,13 @@
 `[2]`（导入 Token，`_relay_config`）与 `[3]`（导入第三方节点，`_import_link_config`）都收敛到这一个函数。入参只有两个：落地 outbound JSON 与落地元信息 JSON（`_relay_landing_meta` 打包的 `token_id`/`token_scope`/`landing_inbound`，第三方导入时为空），`dest_type`/`dest_addr`/`dest_port` 由函数自己从 outbound 派生，调用方不再重复解析：
 
 1. 校验落地地址/端口与 outbound 结构（`type`/`server`/`server_port` 完整性），HTTP 落地额外区分 https 并提示不支持 UDP；
-2. 选择入口协议（5 种）；UDP 协议连带决定监听网络类型，并做两项互斥检查：
+2. 选择入口来源：`[1]` 新建入口走 `_relay_prompt_new_entry`（交互与材料生成），`[2]` 复用主配置已有节点，`[0]` 取消；
+3. 新建入口：选择协议（5 种）；UDP 协议连带决定监听网络类型，并做两项互斥检查：
    - 入口端口不得落在已有 Hysteria2 端口跳跃范围内；
    - 该入站 tag 不得已被 WARP 出口绑定（否则两条规则并存、只有先匹配的生效）；
-3. 生成入口材料：VLESS-Reality 用 `generate reality-keypair`；Hysteria2/TUIC/AnyTLS 生成**自签 EC 证书**（入口 SNI 默认值）；
-4. 拼三份表示：sing-box `inbound`、分享链接、Clash/Mihomo `proxy`；tag 固定为 `<协议>-in-<监听端口>` 与 `relay-out-<监听端口>`；
-5. 事务提交：`relay.json` 追加 inbound/outbound/rule，`relay_links.json` 记录分享链接与落地信息，`clash.yaml` 追加节点并挂进分组；随后组合校验 + 单次重启；Hysteria2 端口跳跃在重启后追加 nft 重定向规则。
+4. 生成入口材料：VLESS-Reality 用 `generate reality-keypair`；Hysteria2/TUIC/AnyTLS 生成**自签 EC 证书**（入口 SNI 默认值）；客户端连接地址由 `_relay_choose_connect_addr` 给出（多 IPv4/IPv6 编号选择，与主面板同源）；
+5. 拼三份表示：sing-box `inbound`、分享链接、Clash/Mihomo `proxy`；tag 固定为 `<协议>-in-<监听端口>` 与 `relay-out-<监听端口>`；
+6. 事务提交：`relay.json` 追加 inbound（仅新建）/outbound/rule，`relay_links.json` 记录分享链接、落地信息与入口归属，`clash.yaml` 追加节点并挂进分组（仅新建）；随后组合校验 + 单次重启；Hysteria2 端口跳跃在重启后追加 nft 重定向规则。
 
 ### 2.4 运行时：双配置装载
 
@@ -139,6 +140,15 @@
 - 未覆盖：策略只描述"证书能不能验"，不替代连通性自检（P0-1）；QUIC 系（Hysteria2 / TUIC / AnyTLS）无法用 `openssl s_client` 探测，入口侧判定只依赖本地证书文件。
 - 名字必须同时匹配：`strict` 只在「证书可验 **且** 证书覆盖客户端实际要用的 SNI」时成立。落地侧用 `_relay_resolve_sni` 得出 SNI 后过 `_relay_tls_cert_matches_name`，不覆盖就退回 `insecure` 并提示改 SNI；入口的配置回查分支也加了同一道判断。少了它，证书可信但域名不符会让出站握手直接失败——改造前至少能连。同理，入口自签分支在生成前先 `rm -f` 目标证书：同名 tag 的旧文件残留会让「本次生成失败」被之后的 `-s` 检查当成成功，静默沿用旧证书。
 - 重复收敛：5 个落地渲染器共用的 `.tls.insecure` 打点、3 个入口 Clash 节点的 `skip-cert-verify`、「仅自签才写指纹」各抽一个函数（`_relay_tls_stamp_outbound` / `_relay_tls_stamp_proxy` / `_relay_tls_pin_param`），策略解释只留一份。
+
+### 2.14 复用主配置节点作为入口（`# --- 复用已有入站 ---` 块）
+
+- 动机：一台机器常常已经用主面板建好了入口节点，仅为了加一条出口再建同协议入口，会让分享链接、证书与端口都多一份；复用把链路缩成「已有 inbound + 一条 route 规则 + 落地 outbound」。
+- 候选（`_relay_reusable_inbounds`）：取 `config.json` 的 inbounds，排除 `direct` / `pf-in-*` / `relay-out-*`、已出现在两份配置任一路由规则里的 tag、已绑定 WARP 的节点、已存在于 `relay.json` 或 `relay_links.json` 的 tag；普通节点必须监听非回环地址，`argo-*` 固定监听回环因而例外（客户端经隧道进入）。没有分享链接的节点也不列，避免选完才发现无法交付客户端。
+- 归属（`inbound_owned`）：新建入口记 `true`，复用记 `false` 并同时写 `entry_reused` / `entry_source` / `entry_tag`。`_relay_link_inbound_owned` 对缺该字段的历史记录返回 true，保证旧链路的删除行为不变。
+- 清理：`_delete_relay` 与 `_clear_all_relays` 只对 `inbound_owned != false` 的链路删除 `relay.json` 的 inbound、Clash 节点与 `*.pem` / `*.key`；复用链路只摘 route 与 `relay-out-*`。`_clear_all_relays` 的 `relay_tags` 也不再从路由规则取 inbound，否则会把主节点 tag 当成中转资产、连证书一起删掉。
+- 端口：复用入口的监听端口归主面板节点，`_modify_relay_port` 只列 `relay.json` 中真实存在的自建入口，其余提示去主面板 `[5]`。
+- 未覆盖：复用不校验原节点的证书 / SNI 策略与本链路是否兼容，也不改变原节点的监听地址与凭据；入口侧可用性仍需客户端实测。
 
 ## 3. 为何目前这样是成立的
 

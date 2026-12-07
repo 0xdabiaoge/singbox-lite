@@ -52,6 +52,7 @@ YQ_BINARY="/usr/local/bin/yq"
 # 配置文件路径
 MAIN_CONFIG_FILE="${SINGBOX_DIR}/config.json"
 MAIN_METADATA_FILE="${SINGBOX_DIR}/metadata.json"
+ARGO_METADATA_FILE="${SINGBOX_DIR}/argo_metadata.json"
 RELAY_AUX_DIR="${SINGBOX_DIR}"
 RELAY_CLASH_YAML="${RELAY_AUX_DIR}/clash.yaml"
 RELAY_CONFIG_FILE="${RELAY_AUX_DIR}/relay.json"
@@ -324,6 +325,184 @@ _get_public_ip() {
     server_ip="$ip"
     echo "$ip"
 }
+
+# --- 中转连接地址选择 ---
+# 与主面板 _choose_connect_addr 同源：多 IP 主机必须给出 IPv4/IPv6 编号菜单，
+# 不能只探测一个出网地址；当前节点已经使用过的地址要作为默认项保留。
+_relay_conn_ipv4() {
+    local ip
+    ip=$(timeout 5 curl -fsS4 --max-time 3 https://icanhazip.com 2>/dev/null || timeout 5 curl -fsS4 --max-time 3 https://ipinfo.io/ip 2>/dev/null)
+    ip=$(printf '%s' "$ip" | tr -d '[:space:]')
+    [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] && printf '%s' "$ip"
+    return 0
+}
+
+_relay_conn_ipv6() {
+    local ip
+    ip=$(timeout 5 curl -fsS6 --max-time 3 https://icanhazip.com 2>/dev/null || timeout 5 curl -fsS6 --max-time 3 https://ipinfo.io/ip 2>/dev/null)
+    ip=$(printf '%s' "$ip" | tr -d '[:space:]')
+    if [[ "$ip" == *:* ]] && [[ "$ip" =~ ^[0-9a-fA-F:]+$ ]]; then printf '%s' "$ip"; fi
+    return 0
+}
+
+_relay_local_addr_ipv4_usable() {
+    local a b c d
+    [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    a=${BASH_REMATCH[1]}; b=${BASH_REMATCH[2]}; c=${BASH_REMATCH[3]}; d=${BASH_REMATCH[4]}
+    (( a <= 255 && b <= 255 && c <= 255 && d <= 255 )) || return 1
+    (( a == 0 || a == 10 || a == 127 )) && return 1
+    (( a == 169 && b == 254 )) && return 1
+    (( a == 172 && b >= 16 && b <= 31 )) && return 1
+    (( a == 192 && b == 168 )) && return 1
+    (( a == 100 && b >= 64 && b <= 127 )) && return 1
+    return 0
+}
+
+_relay_local_addr_ipv6_usable() {
+    local ip="${1,,}"
+    [[ "$ip" == *:* ]] || return 1
+    [[ "$ip" =~ ^[0-9a-f:]+$ ]] || return 1
+    [[ "$ip" == "::" || "$ip" == "::1" ]] && return 1
+    [[ "$ip" == fe80:* ]] && return 1
+    [[ "$ip" == fc* || "$ip" == fd* ]] && return 1
+    return 0
+}
+
+_relay_local_global_addrs() {
+    command -v ip >/dev/null 2>&1 || return 0
+    local v4 v6 addr
+    v4=$(ip -4 addr show up scope global 2>/dev/null \
+        | awk '/^[ \t]*inet /{sub(/^[ \t]*inet /,""); sub(/\/.*/,""); print}')
+    v6=$(ip -6 addr show up scope global 2>/dev/null \
+        | awk '/^[ \t]*inet6 /{
+                   if ($0 ~ /deprecated/ || $0 ~ /temporary/) next
+                   sub(/^[ \t]*inet6 /,""); sub(/\/.*/,""); print
+               }')
+    while IFS= read -r addr; do
+        [ -n "$addr" ] || continue
+        _relay_local_addr_ipv4_usable "$addr" || continue
+        printf '%s\n' "$addr"
+    done <<< "$v4"
+    while IFS= read -r addr; do
+        [ -n "$addr" ] || continue
+        _relay_local_addr_ipv6_usable "$addr" || continue
+        printf '%s\n' "$addr"
+    done <<< "$v6"
+}
+
+_relay_local_public_addrs() {
+    local v4 v6
+    v4=$(_relay_conn_ipv4 2>/dev/null || true)
+    v6=$(_relay_conn_ipv6 2>/dev/null || true)
+    {
+        printf '%s\n' "$v4"
+        _relay_local_global_addrs 2>/dev/null || true
+        printf '%s\n' "$v6"
+    } | awk -v v4="$v4" -v v6="$v6" '
+        NF == 0 { next }
+        ($0 in seen) { next }
+        { seen[$0] = 1; order[++n] = $0 }
+        END {
+            for (i = 1; i <= n; i++)
+                if (order[i] !~ /:/) print order[i] "\t" ((order[i] == v4) ? "primary" : "")
+            for (i = 1; i <= n; i++)
+                if (order[i] ~ /:/) print order[i] "\t" ((order[i] == v6) ? "primary" : "")
+        }
+    '
+}
+
+# stdout 只输出地址本身，菜单与提示走 stderr，便于 command substitution 取值。
+_relay_choose_connect_addr() {
+    local preferred="${1:-}"
+    local list total i addr mark family choice manual default_addr
+    if [ -n "${NODE_CONNECT_ADDR:-}" ]; then
+        printf '%s' "$NODE_CONNECT_ADDR"
+        return 0
+    fi
+    preferred="${preferred#[}"; preferred="${preferred%]}"
+    # 域名等非 IP 的既有地址不参与本机地址菜单，调用方直接沿用。
+    if [ -n "$preferred" ] && ! _valid_ipv4_literal "$preferred" && ! _valid_ipv6_literal "$preferred"; then
+        printf '%s' "$preferred"
+        return 0
+    fi
+    list=$(_relay_local_public_addrs 2>/dev/null || true)
+    if [ -n "$preferred" ]; then
+        if printf '%s\n' "$list" | cut -f1 | grep -qxF -- "$preferred"; then
+            list=$(printf '%s\n' "$list" | awk -F'\t' -v p="$preferred" 'BEGIN{OFS="\t"} NF { if ($1 == p) print $1, "current"; else print }')
+        elif [ -n "$list" ]; then
+            list="${list}"$'\n'"${preferred}"$'\t'current
+        else
+            list="${preferred}"$'\t'current
+        fi
+    fi
+    total=$(printf '%s\n' "$list" | awk 'NF' | wc -l)
+    total=$((total + 0))
+    if [ "$total" -eq 1 ]; then
+        addr=$(printf '%s\n' "$list" | awk 'NF {print $1; exit}')
+        family=IPv4
+        [[ "$addr" == *:* ]] && family=IPv6
+        _info "检测到本机公网 ${family}: ${addr}（唯一地址，已自动使用）"
+        printf '%s' "$addr"
+        return 0
+    fi
+    if [ "$total" -gt 1 ]; then
+        _info "检测到本机公网地址 ${total} 个"
+        echo "请选择客户端连接地址:" >&2
+        i=0
+        while IFS=$'\t' read -r addr mark; do
+            [ -n "$addr" ] || continue
+            i=$((i + 1))
+            family=IPv4
+            [[ "$addr" == *:* ]] && family=IPv6
+            case "$mark" in
+                current) echo "  ${i}) ${family}  ${addr}（当前节点使用）" >&2 ;;
+                primary) echo "  ${i}) ${family}  ${addr}（已出网）" >&2 ;;
+                *) echo "  ${i}) ${family}  ${addr}" >&2 ;;
+            esac
+        done <<< "$list"
+        echo "  $((i + 1))) 手动输入 IP 或域名" >&2
+        default_addr=$(printf '%s\n' "$list" | awk -F'\t' '$2 == "current" {print $1; exit}')
+        [ -n "$default_addr" ] || default_addr=$(printf '%s\n' "$list" | awk -F'\t' '$2 == "primary" {print $1; exit}')
+        [ -n "$default_addr" ] || default_addr=$(printf '%s\n' "$list" | awk 'NF {print $1; exit}')
+        read -r -p "请选择 [1-$((i + 1))] (回车默认: ${default_addr}): " choice || return 1
+        choice=$(printf '%s' "$choice" | tr -d '[:space:]')
+        if [ -z "$choice" ]; then
+            printf '%s' "$default_addr"
+            return 0
+        fi
+        if [ "$choice" = "$((i + 1))" ]; then
+            while true; do
+                read -r -p "请输入连接地址: " manual || return 1
+                manual="${manual:-$default_addr}"
+                manual="${manual#[}"; manual="${manual%]}"
+                if [ -n "$manual" ] && _valid_server_address "$manual"; then
+                    printf '%s' "$manual"
+                    return 0
+                fi
+                _error "连接地址无效，请输入 IPv4、IPv6 或域名。"
+            done
+        fi
+        if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "$i" ]; then
+            addr=$(printf '%s\n' "$list" | awk 'NF' | sed -n "${choice}p" | cut -f1)
+            printf '%s' "$addr"
+            return 0
+        fi
+        _warn "编号无效，使用默认地址: ${default_addr}"
+        printf '%s' "$default_addr"
+        return 0
+    fi
+    _warn "未能自动检测公网 IPv4 / IPv6。"
+    while true; do
+        read -r -p "请输入连接地址: " manual || return 1
+        manual="${manual#[}"; manual="${manual%]}"
+        if [ -n "$manual" ] && _valid_server_address "$manual"; then
+            printf '%s' "$manual"
+            return 0
+        fi
+        _error "连接地址无效，请输入 IPv4、IPv6 或域名。"
+    done
+}
+# --- 中转连接地址选择结束 ---
 
 # 端口冲突检测 (与主脚本 singbox.sh 保持一致，区分 TCP/UDP)
 _check_port_occupied() {
@@ -1732,55 +1911,62 @@ _manual_socks_outbound() {
 
 # --- 2.1 导入第三方节点 ---
 _import_link_config() {
-    echo -e "${CYAN}"
-    echo '  ╔═══════════════════════════════════════╗'
-    echo '  ║     中转机：导入第三方落地节点        ║'
-    echo '  ╚═══════════════════════════════════════╝'
-    echo -e "${NC}"
-    echo -e "    ${YELLOW}[0]${NC} 返回"
-    echo -e "    ${GREEN}[1]${NC} VLESS + TCP + Reality + Vision（链接）"
-    echo -e "    ${GREEN}[2]${NC} VLESS + WebSocket + TLS（链接，如 CF CDN / Argo）"
-    echo -e "    ${GREEN}[3]${NC} 纯 VLESS + TCP（链接）"
-    echo -e "    ${GREEN}[4]${NC} Shadowsocks aes-128-gcm（链接）"
-    echo -e "    ${GREEN}[5]${NC} Shadowsocks aes-256-gcm（链接）"
-    echo -e "    ${GREEN}[6]${NC} HTTPS / HTTP 代理（链接导入，支持 https:// 或 http://）"
-    echo -e "    ${GREEN}[7]${NC} HTTPS / HTTP 代理（手动输入）"
-    echo -e "    ${GREEN}[8]${NC} SOCKS5 无认证（手动输入）"
-    echo -e "    ${GREEN}[9]${NC} SOCKS5 用户名密码认证（手动输入）"
-    echo -e "    ${GREEN}[10]${NC} Shadowsocks 2022-blake3-aes-128-gcm（链接）"
-    echo -e "    ${GREEN}[11]${NC} Shadowsocks 2022-blake3-aes-256-gcm（链接）"
-    echo ""
-
     local choice parser_mode validation_mode outbound_json parser_status share_link
-    read -r -p "  请选择第三方节点类型 [0-11]: " choice
-    case "$choice" in
-        0) return ;;
-        1) parser_mode="vless-reality-vision" ;;
-        2) parser_mode="vless-ws-tls" ;;
-        3) parser_mode="vless-tcp" ;;
-        4) parser_mode="ss-aes-128-gcm" ;;
-        5) parser_mode="ss-aes-256-gcm" ;;
-        6) parser_mode="https-proxy" ;;
-        7)
-            outbound_json=$(_manual_http_outbound) || { read -r -p "  按回车键返回..."; return; }
-            if echo "$outbound_json" | jq -e '.tls.enabled == true' >/dev/null 2>&1; then
-                validation_mode="https-proxy"
-            else
-                validation_mode="http-proxy"
-            fi
-            ;;
-        8)
-            validation_mode="socks5-none"
-            outbound_json=$(_manual_socks_outbound none) || { read -r -p "  按回车键返回..."; return; }
-            ;;
-        9)
-            validation_mode="socks5-auth"
-            outbound_json=$(_manual_socks_outbound auth) || { read -r -p "  按回车键返回..."; return; }
-            ;;
-        10) parser_mode="ss-2022-aes-128-gcm" ;;
-        11) parser_mode="ss-2022-aes-256-gcm" ;;
-        *) _error "无效选项"; read -r -p "  按回车键返回..."; return ;;
-    esac
+    while true; do
+        parser_mode=""
+        validation_mode=""
+        outbound_json=""
+        echo -e "${CYAN}"
+        echo '  ╔═══════════════════════════════════════╗'
+        echo '  ║     中转机：导入第三方落地节点        ║'
+        echo '  ╚═══════════════════════════════════════╝'
+        echo -e "${NC}"
+        echo -e "    ${YELLOW}[0]${NC} 返回"
+        echo -e "    ${GREEN}[1]${NC} VLESS + TCP + Reality + Vision（链接）"
+        echo -e "    ${GREEN}[2]${NC} VLESS + WebSocket + TLS（链接，如 CF CDN / Argo）"
+        echo -e "    ${GREEN}[3]${NC} 纯 VLESS + TCP（链接）"
+        echo -e "    ${GREEN}[4]${NC} Shadowsocks aes-128-gcm（链接）"
+        echo -e "    ${GREEN}[5]${NC} Shadowsocks aes-256-gcm（链接）"
+        echo -e "    ${GREEN}[6]${NC} HTTPS / HTTP 代理（链接导入，支持 https:// 或 http://）"
+        echo -e "    ${GREEN}[7]${NC} HTTPS / HTTP 代理（手动输入）"
+        echo -e "    ${GREEN}[8]${NC} SOCKS5 无认证（手动输入）"
+        echo -e "    ${GREEN}[9]${NC} SOCKS5 用户名密码认证（手动输入）"
+        echo -e "    ${GREEN}[10]${NC} Shadowsocks 2022-blake3-aes-128-gcm（链接）"
+        echo -e "    ${GREEN}[11]${NC} Shadowsocks 2022-blake3-aes-256-gcm（链接）"
+        echo ""
+
+        read -r -p "  请选择第三方节点类型 [0-11]: " choice || return 1
+        choice=$(printf '%s' "$choice" | tr -d '[:space:]')
+        case "$choice" in
+            0) return ;;
+            1) parser_mode="vless-reality-vision" ;;
+            2) parser_mode="vless-ws-tls" ;;
+            3) parser_mode="vless-tcp" ;;
+            4) parser_mode="ss-aes-128-gcm" ;;
+            5) parser_mode="ss-aes-256-gcm" ;;
+            6) parser_mode="https-proxy" ;;
+            7)
+                outbound_json=$(_manual_http_outbound) || { read -r -p "  按回车键返回..."; return; }
+                if echo "$outbound_json" | jq -e '.tls.enabled == true' >/dev/null 2>&1; then
+                    validation_mode="https-proxy"
+                else
+                    validation_mode="http-proxy"
+                fi
+                ;;
+            8)
+                validation_mode="socks5-none"
+                outbound_json=$(_manual_socks_outbound none) || { read -r -p "  按回车键返回..."; return; }
+                ;;
+            9)
+                validation_mode="socks5-auth"
+                outbound_json=$(_manual_socks_outbound auth) || { read -r -p "  按回车键返回..."; return; }
+                ;;
+            10) parser_mode="ss-2022-aes-128-gcm" ;;
+            11) parser_mode="ss-2022-aes-256-gcm" ;;
+            *) _error "无效选项"; continue ;;
+        esac
+        break
+    done
 
     if [ -n "$parser_mode" ]; then
         if [[ "$parser_mode" == ss-2022-* ]]; then
@@ -2483,10 +2669,17 @@ _landing_config() {
         echo -e "${YELLOW}[注意] 已自动隐藏 Shadowsocks-2022 节点 (因需要同步时间，屏蔽SS2022加密)${NC}"
     fi
     
-    read -p "  请选择落地节点编号: " choice
-    if ! [[ "$choice" =~ ^[1-9][0-9]*$ ]] || [ "$choice" -ge "$i" ]; then
-        return
-    fi
+    echo -e "    ${YELLOW}[0]${NC} 返回"
+    while true; do
+        read -r -p "  请选择落地节点编号 [0-$((i-1))]: " choice || return 1
+        choice=$(printf '%s' "$choice" | tr -d '[:space:]')
+        [ -z "$choice" ] && continue
+        [ "$choice" = "0" ] && return 0
+        if [[ "$choice" =~ ^[1-9][0-9]*$ ]] && [ "$choice" -lt "$i" ]; then
+            break
+        fi
+        _error "编号超出范围。"
+    done
     
     local selected_node=${node_list[$((choice-1))]}
     # [资源优化] 合并3次jq为1次 (重复提取tag/type/port)
@@ -2500,21 +2693,19 @@ _landing_config() {
         _info "已选择本机中转入口 ${tag}：Token 将指向本机，用于 入口 → 本机中转 → 落地。"
     fi
     
-    # 自动检测地址
-    local token_addr="$server_ip"
-    local detected_addr
+    # 连接地址：clash.yaml 记录的是节点创建时用的客户端地址，域名直接沿用；
+    # IP 则交给地址菜单，多 IP 主机可以改选本机其他 IPv4/IPv6。
+    local token_addr="" detected_addr="" listen_addr
     detected_addr=$(_relay_clash_lookup "$port" '.server')
-    if [ -n "$detected_addr" ]; then
-        token_addr="$detected_addr"
-        _info "自动检测到连接地址: ${CYAN}${token_addr}${NC}"
-    fi
-    
-    # 检测落地机监听地址 (适配层强制 127.0.0.1)
-    local listen_addr=$(echo "$selected_node" | jq -r '.listen // "::"')
+    listen_addr=$(echo "$selected_node" | jq -r '.listen // "::"')
     if [[ "$listen_addr" == "127.0.0.1" || "$listen_addr" == "localhost" ]]; then
         token_addr="127.0.0.1"
+        _info "该节点仅监听回环地址（适配层），Token 连接地址固定为 127.0.0.1。"
+    else
+        [ -n "$detected_addr" ] || detected_addr="$server_ip"
+        token_addr=$(_relay_choose_connect_addr "$detected_addr") || return 1
     fi
-    if [ -z "$token_addr" ]; then
+    if ! _valid_server_address "$token_addr"; then
         _error "无法获取有效的落地连接地址"
         return 1
     fi
@@ -3088,95 +3279,175 @@ _relay_udp_matrix_print() { # 入口协议 落地协议
 }
 # --- UDP 兼容矩阵结束 ---
 
-# --- 通用：完成中转配置 (Inbound + Outbound写入) ---
-# 参数: $1=落地 outbound JSON, $2=落地元信息 JSON（token_id/token_scope/landing_inbound，可省略）
-_finalize_relay_setup() {
-    local outbound_json="${1:-}"
-    local landing_meta="${2:-}"
-    [ -n "$landing_meta" ] || landing_meta='{}'
-    # dest 三元组在两个调用点都只能从 outbound 自身拿到，没必要让调用方再解析一遍、再校验一遍。
-    local dest_type="" dest_addr="" dest_port=""
-    IFS=$'\t' read -r dest_type dest_addr dest_port <<< \
-        "$(printf '%s' "$outbound_json" | jq -r '[.type // "", (.server // .addr // ""), ((.server_port // .port // "") | tostring)] | @tsv' 2>/dev/null)"
-    local token_id="" token_scope="" landing_inbound=""
-    IFS=$'\t' read -r token_id token_scope landing_inbound <<< \
-        "$(printf '%s' "$landing_meta" | jq -r '[.token_id // "", .token_scope // "", .landing_inbound // ""] | @tsv' 2>/dev/null)"
-    _relay_write_boundary || return 1
-    
-    if ! _valid_port "$dest_port" || ! _valid_server_address "$dest_addr"; then
-        _error "落地节点服务器地址或端口无效"
-        return 1
-    fi
-    if ! printf '%s' "$outbound_json" | jq -e '
-        type == "object"
-        and (.type | type == "string" and length > 0)
-        and (.server | type == "string" and length > 0)
-        and (.server_port | type == "number" and floor == . and . >= 1 and . <= 65535)
-    ' >/dev/null 2>&1; then
-        _error "落地 outbound JSON 不完整或端口越界"
-        return 1
-    fi
+# --- 复用已有入站 ---
+# 中转入口不一定非得由本模块新建：主面板已有节点同样可以作为入口，两跳之间仍是
+# 「本机 inbound + 一条 route 规则 + 落地 outbound」。区别只在归属：复用链路的删除
+# 与清空只能动路由记录，不能碰主节点的 inbound、证书或 clash.yaml。
 
-    # sing-box 的 HTTPS 代理仍使用 http outbound，以 tls.enabled 区分明文和 TLS。
-    local dest_label="$dest_type"
-    if [ "$dest_type" == "http" ] && printf '%s' "$outbound_json" | jq -e '.tls.enabled == true' >/dev/null 2>&1; then
-        dest_label="https"
-    fi
-    _success "已解析落地节点: ${dest_label} -> ${dest_addr}:${dest_port}"
-    if [ "$dest_type" == "http" ]; then
-        if [ "$dest_label" == "https" ] && { _valid_ipv4_literal "$dest_addr" || _valid_ipv6_literal "$dest_addr"; }; then
-            _info "若 HTTPS 代理使用域名证书，连接 IP 时需填写证书域名：链接导入可加 ?sni=证书域名，手动输入可填写 TLS 证书域名。"
+_relay_inbound_used_by_route() { # tag
+    local tag="${1:-}" file
+    [ -n "$tag" ] || return 1
+    for file in "$MAIN_CONFIG_FILE" "$RELAY_CONFIG_FILE"; do
+        [ -s "$file" ] || continue
+        jq -e --arg t "$tag" '
+            any((.route.rules // [])[];
+                ((.inbound // null) as $i
+                 | if $i == null then false
+                   elif ($i | type) == "array" then ($i | index($t)) != null
+                   else $i == $t end))
+        ' "$file" >/dev/null 2>&1 && return 0
+    done
+    return 1
+}
+
+_relay_inbound_loopback() { # inbound JSON
+    local listen=""
+    listen=$(printf '%s' "${1:-}" | jq -r '(.listen // "") | tostring' 2>/dev/null)
+    [ "$listen" = "127.0.0.1" ] || [ "$listen" = "::1" ] || [ "$listen" = "localhost" ]
+}
+
+# 输出一行一个候选：tag<TAB>type<TAB>port<TAB>name<TAB>link<TAB>variant
+# 只列「客户端能直连、且当前没有任何路由占用」的主配置节点。
+_relay_reusable_inbounds() {
+    local main_meta="${MAIN_METADATA_FILE:-${SINGBOX_DIR}/metadata.json}"
+    local argo_meta="${ARGO_METADATA_FILE:-${SINGBOX_DIR}/argo_metadata.json}"
+    local links="${RELAY_AUX_DIR}/relay_links.json"
+    local warp_nodes="${WARP_NODES_FILE:-}"
+    [ -s "$MAIN_CONFIG_FILE" ] || return 0
+    jq -c '.inbounds[]? | select(((.tag // "") != "") and ((.tag // "") != "direct"))' \
+        "$MAIN_CONFIG_FILE" 2>/dev/null | while IFS= read -r inbound; do
+        [ -n "$inbound" ] || continue
+        local tag type port name link variant
+        IFS=$'\t' read -r tag type port <<< \
+            "$(printf '%s' "$inbound" | jq -r '[.tag, (.type // ""), ((.listen_port // 0) | tostring)] | @tsv' 2>/dev/null)"
+        [ -n "$tag" ] || continue
+        _valid_port "$port" || continue
+        case "$tag" in
+            pf-in-*|relay-out-*|direct) continue ;;
+        esac
+        # 同一 tag 已由中转模块自建、或已被某条链路引用过，不再重复复用。
+        if [ -s "$RELAY_CONFIG_FILE" ] &&
+            jq -e --arg t "$tag" '[.inbounds[]? | select(.tag == $t)] | length > 0' "$RELAY_CONFIG_FILE" >/dev/null 2>&1; then
+            continue
         fi
-        _warn "【提示】HTTP/HTTPS 代理落地节点通常仅支持 TCP (HTTP CONNECT)，不支持 UDP 转发。"
-        _info "建议中转入口优先选择 VLESS+TCP+Reality、AnyTLS 或 Shadowsocks。"
+        if [ -s "$links" ] && jq -e --arg t "$tag" 'has($t)' "$links" >/dev/null 2>&1; then
+            continue
+        fi
+        _relay_inbound_used_by_route "$tag" && continue
+        if [ -n "$warp_nodes" ] && [ -s "$warp_nodes" ] && _warp_inbound_bound_to_warp "$tag"; then
+            continue
+        fi
+        # Argo 节点固定监听回环，客户端经隧道进来，必须允许；普通节点监听回环则连不上。
+        # 字段逐个取值：@tsv 的连续制表符会被 read 当成空白合并，空字段会串位。
+        case "$tag" in
+            argo-*)
+                link=$(jq -r --arg t "$tag" '.[$t].share_link // ""' "$argo_meta" 2>/dev/null)
+                name=$(jq -r --arg t "$tag" '.[$t].name // ""' "$argo_meta" 2>/dev/null)
+                variant="argo"
+                ;;
+            *)
+                _relay_inbound_loopback "$inbound" && continue
+                link=$(jq -r --arg t "$tag" '.[$t].share_link // ""' "$main_meta" 2>/dev/null)
+                name=$(jq -r --arg t "$tag" '.[$t].name // ""' "$main_meta" 2>/dev/null)
+                variant=$(jq -r --arg t "$tag" '.[$t].variant // ""' "$main_meta" 2>/dev/null)
+                ;;
+        esac
+        [ -n "$link" ] || continue
+        [ -n "$name" ] || name="$tag"
+        [ -n "$variant" ] || variant="$type"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$tag" "$type" "$port" "$name" "$link" "$variant"
+    done
+}
+
+# 菜单一律走 stderr，stdout 只留选中那一行，调用方才能直接按 TSV 解析。
+_relay_pick_reusable_inbound() { # -> 一行候选 TSV；取消返回 1
+    local rows i tag type port name link variant choice
+    rows=$(_relay_reusable_inbounds)
+    if [ -z "$rows" ]; then
+        _warn "没有可作为入口的已有节点：需要未被中转/WARP 占用、非回环监听、且带分享链接的主配置节点。"
+        return 1
     fi
-    
+    i=0
+    {
+        echo -e "\n  ${CYAN}【选择已有节点作为中转入口】${NC}"
+        while IFS=$'\t' read -r tag type port name link variant; do
+            [ -n "$tag" ] || continue
+            i=$((i + 1))
+            echo -e "    ${GREEN}[$i]${NC} ${name} (${variant}:${port})"
+        done <<< "$rows"
+        echo -e "    ${YELLOW}[0]${NC} 返回"
+    } >&2
+    while true; do
+        read -r -p "  请选择入口节点编号 [0-$i]: " choice || return 1
+        choice=$(printf '%s' "$choice" | tr -d '[:space:]')
+        [ -n "$choice" ] || continue
+        [ "$choice" = "0" ] && return 1
+        if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "$i" ]; then
+            printf '%s\n' "$rows" | sed -n "${choice}p"
+            return 0
+        fi
+        _error "编号超出范围。"
+    done
+}
+
+# 历史链路由中转模块自建入口，缺少该字段时必须按「自有」处理，否则会漏删入口。
+_relay_link_inbound_owned() { # 入口 tag -> 0 表示入口由中转模块自建
+    local tag="${1:-}" links="${RELAY_AUX_DIR}/relay_links.json" owned=""
+    [ -n "$tag" ] || return 1
+    [ -s "$links" ] || return 0
+    # jq 的 // 会把 false 当成缺失，这里必须显式比较，否则复用链路会被误判成自建。
+    owned=$(jq -r --arg t "$tag" 'if has($t) and (.[$t].inbound_owned == false) then "false" else "true" end' "$links" 2>/dev/null)
+    [ "$owned" != "false" ]
+}
+# --- 复用已有入站结束 ---
+
+# 新建中转入口的交互与材料生成：协议、连接地址、端口、SNI、混淆/跳跃、证书。
+# 结果打包成一份信封交回 _finalize_relay_setup，写入与回滚仍只有一份实现。
+# 参数: $1=落地协议标签（用于默认节点名）
+_relay_prompt_new_entry() {
+    local dest_label="${1:-relay}"
+    local relay_choice="" relay_type="" listen_network="tcp"
+    local listen_port="" entrance_sni="" node_name="" default_name
+    local inbound_tag="" outbound_tag="" inbound_json="" link="" proxy_json="" envelope=""
+    local obfs_password="" port_range="" hop_start="" hop_end="" hop_conflict=""
+    local detected_relay_ip="" relay_server_ip="" input_relay_ip="" link_ip=""
+
     # --- 选择中转入口协议 ---
-    echo -e "\n  ${CYAN}【请选择本机的 [中转入口] 协议】${NC}"
-    echo -e "    ${GREEN}[1]${NC} VLESS + TCP + Reality + Vision"
-    echo -e "    ${GREEN}[2]${NC} Hysteria2"
-    echo -e "    ${GREEN}[3]${NC} TUICv5"
-    echo -e "    ${GREEN}[4]${NC} AnyTLS"
-    echo -e "    ${GREEN}[5]${NC} Shadowsocks aes-256-gcm"
-    echo ""
-    read -p "  请输入选项 [1-5]: " relay_choice
-    
-    local relay_type=""
-    local listen_network="tcp"
-    case "$relay_choice" in
-        1) relay_type="vless-reality" ;;
-        2) relay_type="hysteria2"; listen_network="udp" ;;
-        3) relay_type="tuic"; listen_network="udp" ;;
-        4) relay_type="anytls" ;;
-        5) relay_type="shadowsocks" ;;
-        *) _error "无效选项"; return 1 ;;
-    esac
+    while true; do
+        echo -e "\n  ${CYAN}【请选择本机的 [中转入口] 协议】${NC}"
+        echo -e "    ${GREEN}[1]${NC} VLESS + TCP + Reality + Vision"
+        echo -e "    ${GREEN}[2]${NC} Hysteria2"
+        echo -e "    ${GREEN}[3]${NC} TUICv5"
+        echo -e "    ${GREEN}[4]${NC} AnyTLS"
+        echo -e "    ${GREEN}[5]${NC} Shadowsocks aes-256-gcm"
+        echo -e "    ${YELLOW}[0]${NC} 取消返回"
+        read -r -p "  请输入选项 [0-5]: " relay_choice || return 1
+        relay_choice=$(printf '%s' "$relay_choice" | tr -d '[:space:]')
+        case "$relay_choice" in
+            1) relay_type="vless-reality"; listen_network="tcp"; break ;;
+            2) relay_type="hysteria2"; listen_network="udp"; break ;;
+            3) relay_type="tuic"; listen_network="udp"; break ;;
+            4) relay_type="anytls"; listen_network="tcp"; break ;;
+            5) relay_type="shadowsocks"; listen_network="tcp"; break ;;
+            0) return 1 ;;
+            *) _error "无效选项" ;;
+        esac
+    done
 
     # 入口定 UDP/QUIC 之后才能判组合：两类协议两侧都要支持，UDP 才真的能过。
     _relay_udp_matrix_print "$relay_type" "$dest_label"
 
     # 分享链接和 Clash 使用客户端连接中转入口的地址，不能假定出口 IP 就是入口 IP。
-    local detected_relay_ip relay_server_ip input_relay_ip
     detected_relay_ip=$(_get_public_ip)
-    while true; do
-        if [ -n "$detected_relay_ip" ]; then
-            read -r -p "  请输入客户端连接中转入口的 IP 或域名 (回车默认: ${detected_relay_ip}): " input_relay_ip || return 1
-        else
-            read -r -p "  无法自动检测入口 IP，请输入客户端连接中转入口的 IP 或域名: " input_relay_ip || return 1
-        fi
-        relay_server_ip="${input_relay_ip:-$detected_relay_ip}"
-        if [[ "$relay_server_ip" == \[*\] ]]; then
-            relay_server_ip="${relay_server_ip:1:${#relay_server_ip}-2}"
-        fi
-        if _valid_server_address "$relay_server_ip"; then
-            break
-        fi
+    relay_server_ip=$(_relay_choose_connect_addr "$detected_relay_ip") || return 1
+    if ! _valid_server_address "$relay_server_ip"; then
         _error "连接地址无效，请输入 IPv4、IPv6 或域名。"
-    done
+        return 1
+    fi
 
     # --- 配置入口详细信息 ---
     while true; do
-        read -p "  请输入本机监听端口 (回车随机): " listen_port
+        read -r -p "  请输入本机监听端口 (回车随机): " listen_port || return 1
         [[ -z "$listen_port" ]] && listen_port=$(( $(od -An -tu2 -N2 /dev/urandom | tr -d ' ') % 40001 + 10000 ))
 
         if ! _valid_port "$listen_port"; then
@@ -3201,28 +3472,30 @@ _finalize_relay_setup() {
             break
         fi
     done
-    
-    local entrance_sni=""
+
     if [ "$relay_type" != "shadowsocks" ]; then
-        read -p "  请输入中转机入口 SNI (回车默认 www.amd.com): " entrance_sni
+        read -r -p "  请输入中转机入口 SNI (回车默认 www.amd.com): " entrance_sni || return 1
         [[ -z "$entrance_sni" ]] && entrance_sni="www.amd.com"
     fi
-    
-    local default_name="${dest_label}-Relay-${listen_port}"
-    read -p "  请输入节点名称 (回车: ${default_name}): " node_name
-    [[ -z "$node_name" ]] && node_name="$default_name"
-    if [ -s "$RELAY_CLASH_YAML" ] && [ -x "$YQ_BINARY" ]; then
-        export PROXY_NAME="$node_name"
-        if "$YQ_BINARY" eval -e '.proxies[] | select(.name == strenv(PROXY_NAME))' "$RELAY_CLASH_YAML" >/dev/null 2>&1; then
-            _error "节点名称已存在，请使用唯一名称: $node_name"
-            return 1
+
+    # 节点名重复时重试，而不是直接结束整个链路创建。
+    default_name="${dest_label}-Relay-${listen_port}"
+    while true; do
+        read -r -p "  请输入节点名称 (回车: ${default_name}): " node_name || return 1
+        node_name="${node_name:-$default_name}"
+        if [ -s "$RELAY_CLASH_YAML" ] && [ -x "$YQ_BINARY" ]; then
+            export PROXY_NAME="$node_name"
+            if "$YQ_BINARY" eval -e '.proxies[] | select(.name == strenv(PROXY_NAME))' "$RELAY_CLASH_YAML" >/dev/null 2>&1; then
+                _error "节点名称已存在，请使用唯一名称: $node_name"
+                continue
+            fi
         fi
-    fi
+        break
+    done
 
     # --- 生成配置 ---
-    local tag_suffix="${listen_port}"
-    local inbound_tag="${relay_type}-in-${tag_suffix}"
-    local outbound_tag="relay-out-${tag_suffix}"
+    inbound_tag="${relay_type}-in-${listen_port}"
+    outbound_tag="relay-out-${listen_port}"
 
     # 反向冲突检测：该入站已被 WARP 节点分流占用时不再创建中转入口，
     # 否则两条规则会并存且只有先匹配的一条生效，菜单看不出静默失效。
@@ -3231,13 +3504,6 @@ _finalize_relay_setup() {
         _warn "请先在主菜单【进阶功能】-> [22] WARP 出口 -> [3] 解除该节点绑定"
         return 1
     fi
-    
-    # 更新 outbound_json 中的 tag
-    outbound_json=$(echo "$outbound_json" | jq --arg t "$outbound_tag" '.tag = $t')
-
-    # 1. 生成 Inbound (本机入口) 与分享链接
-    local inbound_json="" link="" proxy_json="" envelope=""
-    local obfs_password="" port_range="" hop_start="" hop_end=""
 
     # 证书处理 (仅中转入口使用)：先找本机有没有覆盖该 SNI 的公网可信证书，复用后客户端
     # 可以真校验身份；找不到才自签——自签只能让客户端跳过校验。
@@ -3276,11 +3542,8 @@ _finalize_relay_setup() {
         fi
     fi
 
-    # 构造路由规则内容
-    local rule_json=$(jq -n --arg it "$inbound_tag" --arg ot "$outbound_tag" '{"inbound": $it, "outbound": $ot}')
-    
     # 客户端连接地址已在生成配置前确认；IPv6 分享链接需要加方括号。
-    local link_ip="$relay_server_ip"; [[ "$relay_server_ip" == *":"* ]] && link_ip="[$relay_server_ip]"
+    link_ip="$relay_server_ip"; [[ "$relay_server_ip" == *":"* ]] && link_ip="[$relay_server_ip]"
 
     # Hysteria2 的混淆与跳跃端口必须先问清再渲染：渲染器只做拼装，不读终端也不做冲突检测。
     if [ "$relay_type" = "hysteria2" ]; then
@@ -3298,9 +3561,9 @@ _finalize_relay_setup() {
             fi
         fi
 
-        read -p "是否为本 Hysteria2 中转入口开启跳跃端口? (y/N): " hop_choice
+        read -r -p "是否为本 Hysteria2 中转入口开启跳跃端口? (y/N): " hop_choice || hop_choice=""
         if [[ "$hop_choice" == "y" || "$hop_choice" == "Y" ]]; then
-            read -p "请输入接收跳转端口范围 (例如 40000-45000): " port_range
+            read -r -p "请输入接收跳转端口范围 (例如 40000-45000): " port_range || port_range=""
             if [[ "$port_range" =~ ^([0-9]+)-([0-9]+)$ ]]; then
                 hop_start="${BASH_REMATCH[1]}"
                 hop_end="${BASH_REMATCH[2]}"
@@ -3351,6 +3614,133 @@ _finalize_relay_setup() {
         return 1
     fi
 
+    jq -n --arg it "$inbound_tag" --arg rt "$relay_type" --argjson lp "$listen_port" \
+        --arg nn "$node_name" --arg lk "$link" --arg cp "$cert_path" --arg kp "$key_path" \
+        --arg hr "${port_range:-}" --arg hs "${hop_start:-}" --arg he "${hop_end:-}" \
+        --argjson inb "$inbound_json" --argjson px "$proxy_json" \
+        '{inbound_tag:$it, relay_type:$rt, listen_port:$lp, node_name:$nn, link:$lk,
+          cert_path:$cp, key_path:$kp, port_range:$hr, hop_start:$hs, hop_end:$he,
+          inbound:$inb, proxy:$px}'
+}
+
+# --- 通用：完成中转配置 (Inbound + Outbound写入) ---
+# 参数: $1=落地 outbound JSON, $2=落地元信息 JSON（token_id/token_scope/landing_inbound，可省略）
+_finalize_relay_setup() {
+    local outbound_json="${1:-}"
+    local landing_meta="${2:-}"
+    [ -n "$landing_meta" ] || landing_meta='{}'
+    # dest 三元组在两个调用点都只能从 outbound 自身拿到，没必要让调用方再解析一遍、再校验一遍。
+    local dest_type="" dest_addr="" dest_port=""
+    IFS=$'\t' read -r dest_type dest_addr dest_port <<< \
+        "$(printf '%s' "$outbound_json" | jq -r '[.type // "", (.server // .addr // ""), ((.server_port // .port // "") | tostring)] | @tsv' 2>/dev/null)"
+    local token_id="" token_scope="" landing_inbound=""
+    IFS=$'\t' read -r token_id token_scope landing_inbound <<< \
+        "$(printf '%s' "$landing_meta" | jq -r '[.token_id // "", .token_scope // "", .landing_inbound // ""] | @tsv' 2>/dev/null)"
+    _relay_write_boundary || return 1
+    
+    if ! _valid_port "$dest_port" || ! _valid_server_address "$dest_addr"; then
+        _error "落地节点服务器地址或端口无效"
+        return 1
+    fi
+    if ! printf '%s' "$outbound_json" | jq -e '
+        type == "object"
+        and (.type | type == "string" and length > 0)
+        and (.server | type == "string" and length > 0)
+        and (.server_port | type == "number" and floor == . and . >= 1 and . <= 65535)
+    ' >/dev/null 2>&1; then
+        _error "落地 outbound JSON 不完整或端口越界"
+        return 1
+    fi
+
+    # sing-box 的 HTTPS 代理仍使用 http outbound，以 tls.enabled 区分明文和 TLS。
+    local dest_label="$dest_type"
+    if [ "$dest_type" == "http" ] && printf '%s' "$outbound_json" | jq -e '.tls.enabled == true' >/dev/null 2>&1; then
+        dest_label="https"
+    fi
+    _success "已解析落地节点: ${dest_label} -> ${dest_addr}:${dest_port}"
+    if [ "$dest_type" == "http" ]; then
+        if [ "$dest_label" == "https" ] && { _valid_ipv4_literal "$dest_addr" || _valid_ipv6_literal "$dest_addr"; }; then
+            _info "若 HTTPS 代理使用域名证书，连接 IP 时需填写证书域名：链接导入可加 ?sni=证书域名，手动输入可填写 TLS 证书域名。"
+        fi
+        _warn "【提示】HTTP/HTTPS 代理落地节点通常仅支持 TCP (HTTP CONNECT)，不支持 UDP 转发。"
+        _info "建议中转入口优先选择 VLESS+TCP+Reality、AnyTLS 或 Shadowsocks。"
+    fi
+    
+    # --- 选择入口来源 ---
+    # 入口可以新建，也可以直接复用主面板已有节点：后者不新增 inbound，只补一条路由。
+    local entry_mode="new" entry_choice="" picked="" entry_type="" entry_variant=""
+    local inbound_tag="" outbound_tag="" inbound_json="" link="" proxy_json=""
+    local relay_type="" listen_network="tcp" listen_port=""
+    local node_name="" cert_path="" key_path="" port_range="" hop_start="" hop_end=""
+    local inbound_owned="true" entry_source="relay" entry_reused="false" entry_json=""
+    while true; do
+        echo -e "\n  ${CYAN}【中转入口来源】${NC}"
+        echo -e "    ${GREEN}[1]${NC} 新建中转入口节点"
+        echo -e "    ${GREEN}[2]${NC} 复用主面板已有节点作为入口"
+        echo -e "    ${YELLOW}[0]${NC} 取消返回"
+        read -r -p "  请选择 [0-2]: " entry_choice || return 1
+        entry_choice=$(printf '%s' "$entry_choice" | tr -d '[:space:]')
+        case "$entry_choice" in
+            ""|1) entry_mode="new"; break ;;
+            2)
+                picked=$(_relay_pick_reusable_inbound) || continue
+                IFS=$'\t' read -r inbound_tag entry_type listen_port node_name link entry_variant <<< "$picked"
+                entry_mode="reuse"
+                break
+                ;;
+            0) return 1 ;;
+            *) _error "无效选项" ;;
+        esac
+    done
+
+    if [ "$entry_mode" = "new" ]; then
+        entry_json=$(_relay_prompt_new_entry "$dest_label") || return 1
+        inbound_tag=$(printf '%s' "$entry_json" | jq -r '.inbound_tag')
+        relay_type=$(printf '%s' "$entry_json" | jq -r '.relay_type')
+        listen_port=$(printf '%s' "$entry_json" | jq -r '.listen_port')
+        node_name=$(printf '%s' "$entry_json" | jq -r '.node_name')
+        link=$(printf '%s' "$entry_json" | jq -r '.link')
+        cert_path=$(printf '%s' "$entry_json" | jq -r '.cert_path')
+        key_path=$(printf '%s' "$entry_json" | jq -r '.key_path')
+        port_range=$(printf '%s' "$entry_json" | jq -r '.port_range')
+        hop_start=$(printf '%s' "$entry_json" | jq -r '.hop_start')
+        hop_end=$(printf '%s' "$entry_json" | jq -r '.hop_end')
+        inbound_json=$(printf '%s' "$entry_json" | jq -c '.inbound')
+        proxy_json=$(printf '%s' "$entry_json" | jq -c '.proxy')
+        [[ "$relay_type" == "hysteria2" || "$relay_type" == "tuic" ]] && listen_network="udp"
+        inbound_owned="true"; entry_source="relay"; entry_reused="false"
+    else
+        relay_type="${entry_variant:-$entry_type}"
+        # UDP 兼容矩阵按节点的真实传输判定，variant 只用于展示与记录。
+        _relay_udp_matrix_print "$entry_type" "$dest_label"
+        inbound_owned="false"; entry_source="main"; entry_reused="true"
+        _info "已选择复用入口 ${node_name}（${inbound_tag}，监听 ${listen_port}）。"
+        _info "该入口的协议、凭据与分享链接沿用主面板节点；修改端口/名称/地址请到主面板 [5]。"
+        if ! jq -e --arg t "$inbound_tag" '.inbounds[]? | select(.tag == $t)' "$MAIN_CONFIG_FILE" >/dev/null 2>&1; then
+            _error "主配置中已找不到入口节点 ${inbound_tag}，请重新选择。"
+            return 1
+        fi
+        if _relay_inbound_used_by_route "$inbound_tag"; then
+            _error "入口节点 ${inbound_tag} 已被某条路由占用，不能重复复用。"
+            return 1
+        fi
+        if [ -n "${WARP_NODES_FILE:-}" ] && [ -s "${WARP_NODES_FILE}" ] &&
+            _warp_inbound_bound_to_warp "$inbound_tag"; then
+            _error "入口节点 ${inbound_tag} 已绑定 WARP 出口，不能作为中转入口。"
+            return 1
+        fi
+    fi
+
+    outbound_tag="relay-out-${listen_port}"
+    if jq -e --arg tag "$outbound_tag" '.outbounds[]? | select(.tag == $tag)' "$RELAY_CONFIG_FILE" >/dev/null 2>&1; then
+        _error "落地出口 tag 已存在: $outbound_tag，请先检查 relay.json 中的残留记录"
+        return 1
+    fi
+    # 更新 outbound_json 中的 tag
+    outbound_json=$(echo "$outbound_json" | jq --arg t "$outbound_tag" '.tag = $t')
+    local rule_json
+    rule_json=$(jq -n --arg it "$inbound_tag" --arg ot "$outbound_tag" '{"inbound": $it, "outbound": $ot}')
+
     _info "正在事务写入中转配置..."
     local CONFIG_FILE="$RELAY_CONFIG_FILE"
     local LINKS_FILE="${RELAY_AUX_DIR}/relay_links.json"
@@ -3366,28 +3756,49 @@ _finalize_relay_setup() {
         return 1
     fi
 
-    if _network_port_conflict "$listen_port" "$listen_network"; then
+    # 复用入口沿用已有监听，端口本就属于该节点，不能按「新监听」再查一次冲突。
+    if [ "$entry_mode" = "new" ] && _network_port_conflict "$listen_port" "$listen_network"; then
         _error "提交前发现 ${listen_network^^} 端口 ${listen_port} 已被占用"
         _txn_rollback "$txn_dir"
         _state_lock_release
         return 1
     fi
-    export PROXY_NAME="$node_name"
-    if "$YQ_BINARY" eval -e '.proxies[] | select(.name == strenv(PROXY_NAME))' "$RELAY_CLASH_YAML" >/dev/null 2>&1; then
-        _error "提交前发现 Clash 节点名称已存在: $node_name"
-        _txn_rollback "$txn_dir"
-        _state_lock_release
-        return 1
+    if [ "$inbound_owned" = "true" ]; then
+        export PROXY_NAME="$node_name"
+        if "$YQ_BINARY" eval -e '.proxies[] | select(.name == strenv(PROXY_NAME))' "$RELAY_CLASH_YAML" >/dev/null 2>&1; then
+            _error "提交前发现 Clash 节点名称已存在: $node_name"
+            _txn_rollback "$txn_dir"
+            _state_lock_release
+            return 1
+        fi
+
+        if jq -e --arg tag "$inbound_tag" '.inbounds[]? | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null 2>&1; then
+            _error "中转入口 tag 已存在: $inbound_tag"
+            _txn_rollback "$txn_dir"
+            _state_lock_release
+            return 1
+        fi
+    else
+        # 复用入口不新增 inbound，但提交前仍要确认节点可用，避免选择后被其他操作占用。
+        if ! jq -e --arg tag "$inbound_tag" '.inbounds[]? | select(.tag == $tag)' "$MAIN_CONFIG_FILE" >/dev/null 2>&1; then
+            _error "提交前发现主配置已无入口节点: $inbound_tag"
+            _txn_rollback "$txn_dir"
+            _state_lock_release
+            return 1
+        fi
+        if _relay_inbound_used_by_route "$inbound_tag"; then
+            _error "提交前发现入口节点已被其他路由占用: $inbound_tag"
+            _txn_rollback "$txn_dir"
+            _state_lock_release
+            return 1
+        fi
     fi
 
-    if jq -e --arg tag "$inbound_tag" '.inbounds[]? | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null 2>&1; then
-        _error "中转入口 tag 已存在: $inbound_tag"
-        _txn_rollback "$txn_dir"
-        _state_lock_release
-        return 1
+    if [ "$inbound_owned" = "true" ]; then
+        combined_filter=".inbounds = (.inbounds // []) + [$inbound_json] | .outbounds = [$outbound_json] + (.outbounds // []) | .route = (.route // {\"rules\":[]}) | .route.rules = (.route.rules // []) + [$rule_json]"
+    else
+        combined_filter=".outbounds = [$outbound_json] + (.outbounds // []) | .route = (.route // {\"rules\":[]}) | .route.rules = (.route.rules // []) + [$rule_json]"
     fi
-
-    combined_filter=".inbounds = (.inbounds // []) + [$inbound_json] | .outbounds = [$outbound_json] + (.outbounds // []) | .route = (.route // {\"rules\":[]}) | .route.rules = (.route.rules // []) + [$rule_json]"
     if ! _atomic_modify_json "$CONFIG_FILE" "$combined_filter"; then
         _txn_rollback "$txn_dir"
         _state_lock_release
@@ -3398,16 +3809,32 @@ _finalize_relay_setup() {
         --arg landing_type "$dest_label" --arg landing_addr "${dest_addr}:${dest_port}" --arg node_name "$node_name" \
         --argjson listen_port "$listen_port" --arg hop "${port_range:-}" --arg token_id "${token_id:-}" \
         --arg token_scope "${token_scope:-}" --arg landing_inbound "${landing_inbound:-}" \
-        '{link:$link,created_at:$created,relay_type:$relay_type,landing_type:$landing_type,landing_addr:$landing_addr,node_name:$node_name,listen_port:$listen_port}
+        --argjson inbound_owned "$inbound_owned" --arg entry_source "$entry_source" \
+        --argjson entry_reused "$entry_reused" --arg entry_tag "$inbound_tag" \
+        '{link:$link,created_at:$created,relay_type:$relay_type,landing_type:$landing_type,landing_addr:$landing_addr,node_name:$node_name,listen_port:$listen_port,
+          inbound_owned:$inbound_owned,entry_source:$entry_source,entry_reused:$entry_reused,entry_tag:$entry_tag}
          | if $hop != "" then .port_hopping=$hop else . end
          | if $token_id != "" then .token_id=$token_id else . end
          | if $token_scope != "" then .token_scope=$token_scope else . end
          | if $landing_inbound != "" then .landing_inbound=$landing_inbound else . end') || true
     tmp=$(_make_same_dir_tmp "$LINKS_FILE") || true
     if [ -z "$metadata" ] || [ -z "$tmp" ] || ! jq --arg tag "$inbound_tag" --argjson meta "$metadata" '.[$tag] = $meta' "$LINKS_FILE" > "$tmp" \
-        || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$LINKS_FILE" || ! _add_node_to_relay_yaml "$proxy_json" \
-        || ! _restart_checked; then
+        || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$LINKS_FILE"; then
         [ -n "$tmp" ] && rm -f -- "$tmp"
+        if _txn_rollback "$txn_dir"; then
+            _error "中转配置提交失败，已恢复原配置"
+        fi
+        _state_lock_release
+        return 1
+    fi
+    if [ "$inbound_owned" = "true" ] && ! _add_node_to_relay_yaml "$proxy_json"; then
+        if _txn_rollback "$txn_dir"; then
+            _error "中转客户端配置写入失败，已恢复原配置"
+        fi
+        _state_lock_release
+        return 1
+    fi
+    if ! _restart_checked; then
         if _txn_rollback "$txn_dir"; then
             _error "中转配置提交失败，已恢复原配置"
         fi
@@ -3455,14 +3882,20 @@ _finalize_relay_setup() {
     echo -e "${YELLOW}═══════════════════ 配置成功 ═══════════════════${NC}"
     _success "中转配置已生效！"
     echo -e "  节点名称: ${GREEN}$node_name${NC}"
+    if [ "$inbound_owned" = "true" ]; then
+        echo -e "  入口来源: ${CYAN}本模块新建${NC}"
+    else
+        echo -e "  入口来源: ${CYAN}复用主配置节点 ${inbound_tag}${NC}"
+    fi
     echo -e "  中转协议: ${CYAN}$relay_type${NC}"
     echo -e "  落地协议: ${CYAN}$dest_label${NC}"
     echo -e "  落地地址: ${CYAN}${dest_addr}:${dest_port}${NC}"
     echo -e "  本地监听: ${CYAN}$listen_port${NC}"
     echo -e "分享链接:"
     echo -e "${CYAN}$link${NC}"
-    echo -e "${YELLOW}═════════════════════════════════════════════════${NC}"
-    read -p "  按回车键返回..." || true
+    if [ "$inbound_owned" != "true" ]; then
+        _info "删除该链路只移除路由记录，主面板节点 ${inbound_tag} 与其分享链接保持不变。"
+    fi
     return 0
 }
 
@@ -3682,6 +4115,7 @@ _view_relays() {
         local node_name="未知节点"
         local relay_type="--"
         local token_id=""
+        local entry_source="本模块新建"
         
         if [ -f "$LINKS_FILE" ]; then
             metadata=$(jq -r --arg t "$in_tag" '.[$t] // empty' "$LINKS_FILE")
@@ -3692,6 +4126,10 @@ _view_relays() {
                     node_name=$(echo "$metadata" | jq -r '.node_name // "未知节点"')
                     relay_type=$(echo "$metadata" | jq -r '.relay_type // "--"')
                     token_id=$(echo "$metadata" | jq -r '.token_id // ""')
+                    # 复用入口删链路时不会动主节点，列表里必须标出来，避免误以为节点会被一起删。
+                    if [ "$(echo "$metadata" | jq -r 'if .inbound_owned == false then "reuse" else "own" end')" = "reuse" ]; then
+                        entry_source="复用主配置节点（删除链路不会删除该节点）"
+                    fi
                 else
                     link="$metadata"
                 fi
@@ -3700,6 +4138,7 @@ _view_relays() {
 
         echo -e "  ${GREEN}[$i]${NC} ${YELLOW}${node_name}${NC}"
         echo -e "      入口索引: ${CYAN}${in_tag}${NC}"
+        echo -e "      入口来源: ${entry_source}"
         echo -e "      中转方式: ${relay_type}"
         echo -e "      落地目标: ${landing_info}"
         [ -n "$token_id" ] && echo -e "      凭据编号: ${CYAN}${token_id}${NC}"
@@ -3737,7 +4176,8 @@ _clear_all_relays() {
             $tag,
             (.value.node_name // "__SINGBOXLITE_EMPTY__"),
             (.value.port_hopping // "__SINGBOXLITE_EMPTY__"),
-            ((.value.listen_port // ([ $config[0].inbounds[]? | select(.tag == $tag) | .listen_port ][0] // "")) | tostring)
+            ((.value.listen_port // ([ $config[0].inbounds[]? | select(.tag == $tag) | .listen_port ][0] // "")) | tostring),
+            (if (.value | has("inbound_owned")) and (.value.inbound_owned == false) then "false" else "true" end)
           ]
         | @tsv
     ' "$LINKS_FILE" 2>/dev/null) || failed=true
@@ -3750,18 +4190,20 @@ _clear_all_relays() {
     done < <(jq -r '[.[] | select((.token_id // "") != "")] | unique_by(.token_id)
                    | .[] | [.token_id, (.node_name // "")] | @tsv' "$LINKS_FILE" 2>/dev/null)
 
-    while IFS=$'\t' read -r tag node_name hop port; do
+    while IFS=$'\t' read -r tag node_name hop port owned; do
         [ -z "$tag" ] && continue
         [ "$node_name" = "__SINGBOXLITE_EMPTY__" ] && node_name=""
         [ "$hop" = "__SINGBOXLITE_EMPTY__" ] && hop=""
-        if [ -n "$node_name" ] && ! _remove_node_from_relay_yaml "$node_name" "$port"; then
+        # 复用入口的 Clash 节点属于主面板，清空中转不能把它一起摘掉。
+        if [ "$owned" = "true" ] && [ -n "$node_name" ] && ! _remove_node_from_relay_yaml "$node_name" "$port"; then
             failed="true"
             break
         fi
     done <<< "$cleanup_rows"
 
+    # 只认 relay.json 中由本模块创建的入口 tag：路由规则里可能引用主配置节点，
+    # 把它一起收进来会导致清空中转时误删主节点证书。
     relay_tags=$(jq -c '[
-        (.route.rules[]? | select(((.outbound? // "") | startswith("relay-out-"))) | .inbound),
         (.inbounds[]? | select((.tag? // "") | test("^(vless-reality|hysteria2|tuic|anytls|shadowsocks)-in-[0-9]+$")) | .tag)
     ] | unique' "$CONFIG_FILE" 2>/dev/null) || failed=true
 
@@ -3781,11 +4223,14 @@ _clear_all_relays() {
     fi
 
     # 服务已接受新配置后，再精确删除中转自己的证书与 HY2 跳跃规则。
-    while IFS=$'\t' read -r tag node_name hop port; do
+    while IFS=$'\t' read -r tag node_name hop port owned; do
         [ -z "$tag" ] && continue
         [ "$node_name" = "__SINGBOXLITE_EMPTY__" ] && node_name=""
         [ "$hop" = "__SINGBOXLITE_EMPTY__" ] && hop=""
-        rm -f -- "${RELAY_AUX_DIR}/${tag}.pem" "${RELAY_AUX_DIR}/${tag}.key" || failed=true
+        # 复用入口的证书归主面板节点所有，删掉会让原节点直接起不来。
+        if [ "$owned" = "true" ]; then
+            rm -f -- "${RELAY_AUX_DIR}/${tag}.pem" "${RELAY_AUX_DIR}/${tag}.key" || failed=true
+        fi
         if [[ "$hop" =~ ^([0-9]+)-([0-9]+)$ ]]; then
             _nft_apply_redirect_rule delete "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "$port" "singboxlite-relay-hop-${tag}" || failed=true
         fi
@@ -3878,10 +4323,21 @@ _delete_relay() {
     fi
     
     local selected_rule="${rules_list[$((choice-1))]}"
-    local in_tag out_tag relay_port
+    local in_tag out_tag relay_port owned_entry="true" links_meta=""
     in_tag=$(echo "$selected_rule" | jq -r '.inbound')
     out_tag=$(echo "$selected_rule" | jq -r '.outbound')
     relay_port=$(jq -r --arg tag "$in_tag" '.inbounds[]? | select(.tag == $tag) | .listen_port' "$CONFIG_FILE" | head -n 1)
+    if [ -f "$LINKS_FILE" ]; then
+        links_meta=$(jq -r --arg t "$in_tag" '.[$t] // empty' "$LINKS_FILE")
+        [ -n "$relay_port" ] || relay_port=$(printf '%s' "$links_meta" | jq -r '.listen_port // empty' 2>/dev/null)
+        if [ "$(printf '%s' "$links_meta" | jq -r 'if .inbound_owned == false then "false" else "true" end' 2>/dev/null)" = "false" ]; then
+            owned_entry="false"
+        fi
+    fi
+    # 复用入口的 inbound 在主配置里，端口要回主配置查，不能因为 relay.json 没有就拒绝删除。
+    if [ "$owned_entry" = "false" ] && ! _valid_port "$relay_port"; then
+        relay_port=$(jq -r --arg tag "$in_tag" '.inbounds[]? | select(.tag == $tag) | .listen_port' "$MAIN_CONFIG_FILE" | head -n 1)
+    fi
     if ! _valid_port "$relay_port"; then
         _error "无法确认该中转入口端口，已取消删除以避免误操作"
         return 1
@@ -3906,9 +4362,15 @@ _delete_relay() {
         return 1
     fi
 
-    _atomic_modify_json "$CONFIG_FILE" \
-        ".inbounds = [(.inbounds // [])[] | select(.tag != \"$in_tag\")] | .outbounds = [(.outbounds // [])[] | select(.tag != \"$out_tag\")] | .route.rules = [(.route.rules // [])[] | select(.inbound != \"$in_tag\" and .outbound != \"$out_tag\")]" || failed="true"
-    if [ "$failed" != "true" ] && [ -n "$node_name_yaml" ]; then
+    if [ "$owned_entry" = "true" ]; then
+        _atomic_modify_json "$CONFIG_FILE" \
+            ".inbounds = [(.inbounds // [])[] | select(.tag != \"$in_tag\")] | .outbounds = [(.outbounds // [])[] | select(.tag != \"$out_tag\")] | .route.rules = [(.route.rules // [])[] | select(.inbound != \"$in_tag\" and .outbound != \"$out_tag\")]" || failed="true"
+    else
+        # 复用入口的 inbound 属于主配置，只摘掉本链路的出口与路由规则。
+        _atomic_modify_json "$CONFIG_FILE" \
+            ".outbounds = [(.outbounds // [])[] | select(.tag != \"$out_tag\")] | .route.rules = [(.route.rules // [])[] | select(.inbound != \"$in_tag\" and .outbound != \"$out_tag\")]" || failed="true"
+    fi
+    if [ "$failed" != "true" ] && [ "$owned_entry" = "true" ] && [ -n "$node_name_yaml" ]; then
         _remove_node_from_relay_yaml "$node_name_yaml" "$relay_port" || failed="true"
     fi
     if [ "$failed" != "true" ] && [ -f "$LINKS_FILE" ]; then
@@ -3923,7 +4385,9 @@ _delete_relay() {
         return 1
     fi
 
-    rm -f -- "${RELAY_AUX_DIR}/${in_tag}.pem" "${RELAY_AUX_DIR}/${in_tag}.key" || failed=true
+    if [ "$owned_entry" = "true" ]; then
+        rm -f -- "${RELAY_AUX_DIR}/${in_tag}.pem" "${RELAY_AUX_DIR}/${in_tag}.key" || failed=true
+    fi
     if [[ "$port_hopping" =~ ^([0-9]+)-([0-9]+)$ ]]; then
         _nft_apply_redirect_rule delete "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "$relay_port" "singboxlite-relay-hop-${in_tag}" || failed=true
         _save_nftables_rules || failed=true
@@ -3964,18 +4428,32 @@ _modify_relay_port() {
         return
     fi
     
-    local i=1; local rule_list=()
+    local i=1 skipped=0 rule_list=()
     while IFS= read -r rule; do
+        [ -n "$rule" ] || continue
         local in_tag=$(echo "$rule" | jq -r '.inbound')
         local inbound=$(jq -c --arg t "$in_tag" '.inbounds[] | select(.tag == $t)' "$CONFIG_FILE")
+        # 复用入口的监听端口归主面板节点，本模块改了会直接改坏别人的节点。
+        if [ -z "$inbound" ] || [ "$inbound" = "null" ]; then
+            skipped=$((skipped + 1))
+            continue
+        fi
         local port=$(echo "$inbound" | jq -r '.listen_port')
         echo -e "    ${GREEN}[$i]${NC} 端口: ${port} [${in_tag}]"
         rule_list+=("$rule")
         ((i++))
     done <<< "$rules"
+
+    if [ "$skipped" -gt 0 ]; then
+        _info "已跳过 ${skipped} 条复用入口的链路：请到主面板 [5] 修改这些节点的监听端口。"
+    fi
+    if [ "${#rule_list[@]}" -eq 0 ]; then
+        _warn "没有由本模块创建的中转入口可改端口。"
+        return
+    fi
     
     echo ""
-    read -p "  请输入要修改端口的序号: " choice
+    read -r -p "  请输入要修改端口的序号: " choice || return 1
     if ! [[ "$choice" =~ ^[1-9][0-9]*$ ]] || [ "$choice" -ge "$i" ]; then return; fi
     
     local selected_rule=${rule_list[$((choice-1))]}
@@ -5383,7 +5861,7 @@ _menu() {
         echo -e "${CYAN}"
         echo "  ╔═══════════════════════════════════════╗"
         echo "  ║       singbox-lite 进阶转发管理       ║"
-        echo "  ║                (v33)                  ║"
+        echo "  ║                (v34)                  ║"
         echo "  ╚═══════════════════════════════════════╝"
         echo -e "${NC}"
 
@@ -5427,7 +5905,7 @@ _menu() {
         echo -e "  ─────────────────────────────────────────"
         echo -e "    ${YELLOW}[0]${NC} 返回主菜单"
         echo ""
-        read -p "  请输入选项 [0-10]: " choice
+        read -p "  请输入选项 [0-10]: " choice || break
         case $choice in
             1) _landing_config ;;
             2) _relay_config ;;

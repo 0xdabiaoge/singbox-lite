@@ -59,7 +59,7 @@ load() {
     local file="$1" name code
     shift
     for name in "$@"; do
-        code=$(awk -v name="$name" '$0 == name "() {" {p=1} p {print} p && /^}/ {exit}' "$ROOT/$file")
+        code=$(awk -v pfx="$name() {" 'index($0, pfx) == 1 {p=1} p {print} p && /^}$/ {exit}' "$ROOT/$file")
         [ -n "$code" ] || { printf 'missing function: %s\n' "$name" >&2; exit 1; }
         eval "$code"
     done
@@ -433,6 +433,8 @@ echo '== 生成函数入参 =='
 load advanced_relay.sh _valid_port _valid_ipv4_literal _valid_ipv6_literal _valid_hostname _valid_server_address
 finalize_src=$(sed -n '/^_finalize_relay_setup() {$/,/^}$/p' "$ROOT/advanced_relay.sh")
 [ -n "$finalize_src" ] || { echo "抽取 _finalize_relay_setup 失败" >&2; exit 1; }
+prompt_src=$(sed -n '/^_relay_prompt_new_entry() {$/,/^}$/p' "$ROOT/advanced_relay.sh")
+[ -n "$prompt_src" ] || { echo "抽取 _relay_prompt_new_entry 失败" >&2; exit 1; }
 eval "$finalize_src"
 bad_out='{"type":"vless","tag":"TEMP_TAG","server":"","server_port":443}'
 out=$(_finalize_relay_setup "$bad_out" 2>&1); rc=$?
@@ -522,7 +524,7 @@ check "TUIC 入口 + VLESS 落地提示可直通" "yes" \
 check "SS 入口 + SS 落地无输出" "" "$(_relay_udp_matrix shadowsocks shadowsocks)"
 check "https 落地同样告警" "warn" "$(_relay_udp_matrix tuic https | head -n 1 | cut -f1)"
 check "选择入口后调用矩阵" "yes" \
-    "$(grep -q '_relay_udp_matrix_print "\$relay_type" "\$dest_label"' <<< "$finalize_src" && echo yes || echo no)"
+    "$(grep -q '_relay_udp_matrix_print "\$relay_type" "\$dest_label"' <<< "$prompt_src" && echo yes || echo no)"
 
 # --- 11. 协议渲染器 ------------------------------------------------------
 # 三种表示（落地 outbound / 入口 inbound+链接 / Clash proxy）由同一批渲染器产出：
@@ -688,9 +690,9 @@ check "落地机改调渲染器" "yes" \
 check "落地机不再逐协议回查 clash" "0" \
     "$(printf '%s\n' "$landing" | grep -c 'select(.port ==' || true)"
 check "入口侧改调渲染器" "yes" \
-    "$(grep -q '_relay_render_entry_inbound' <<< "$finalize_src" && echo yes || echo no)"
+    "$(grep -q '_relay_render_entry_inbound' <<< "$prompt_src" && echo yes || echo no)"
 check "入口侧不再逐协议拼分享链接" "0" \
-    "$(printf '%s\n' "$finalize_src" | grep -c 'vless://' || true)"
+    "$(printf '%s\n' "$prompt_src" | grep -c 'vless://' || true)"
 
 # --- 12. TLS 材料策略 ------------------------------------------------------
 # 客户端要不要跳过证书校验，取决于证书本身能不能被系统 CA 验出，而不是场景常量。
@@ -816,7 +818,132 @@ check "落地机按证书定策略" "yes" \
 check "落地侧 strict 前校验证书覆盖 SNI" "yes" \
     "$(grep -q '_relay_tls_cert_matches_name' <<< "$landing" && echo yes || echo no)"
 check "入口侧复用可信证书" "yes" \
-    "$(grep -q '_relay_entry_trusted_cert' <<< "$finalize_src" && echo yes || echo no)"
+    "$(grep -q '_relay_entry_trusted_cert' <<< "$prompt_src" && echo yes || echo no)"
+# --- 13. 复用主配置节点作为中转入口 ---------------------------------------
+echo '== 复用已有入站 =='
+RELAY_CLASH_YAML="$SINGBOX_DIR/clash.yaml"
+RELAY_TOKEN_REF_FILE="$SINGBOX_DIR/relay_token_refs.json"
+MAIN_METADATA_FILE="$SINGBOX_DIR/metadata.json"
+ARGO_METADATA_FILE="$SINGBOX_DIR/argo_metadata.json"
+WARP_NODES_FILE="$SINGBOX_DIR/warp-nodes.json"
+printf 'proxies: []\n' > "$RELAY_CLASH_YAML"
+printf '{}\n' > "$RELAY_TOKEN_REF_FILE"
+
+for fn in _relay_inbound_used_by_route _relay_inbound_loopback _relay_reusable_inbounds \
+          _relay_pick_reusable_inbound _relay_link_inbound_owned _relay_udp_matrix_print \
+          _relay_txn_snapshot _cleanup_pending_relay_assets \
+          _delete_relay _clear_all_relays; do
+    load advanced_relay.sh "$fn"
+done
+# 被 WARP 绑定的节点同样不能当中转入口，绑定状态由该函数读取。
+load advanced_relay.sh _warp_inbound_bound_to_warp
+_relay_selfcheck() { return 0; }
+_relay_write_boundary() { return 0; }
+_relay_pending_revoke_notice() { :; }
+# 复用链路若误调这两个函数，会直接报函数不存在，从而暴露越界删除。
+
+seed_reuse_fixture() {
+    jq -n '{
+        inbounds: [
+          {type:"vless", tag:"vless-in-8443", listen:"::", listen_port:8443,
+           users:[{uuid:"11111111-2222-3333-4444-555555555555", flow:"xtls-rprx-vision"}],
+           tls:{enabled:true, server_name:"www.example.com", reality:{enabled:true, public_key:"PUB"}}}
+        ], outbounds:[{type:"direct",tag:"direct"}], route:{rules:[]}}' > "$MAIN_CONFIG_FILE"
+    printf '%s\n' '{"inbounds":[],"outbounds":[],"route":{"rules":[]}}' > "$RELAY_CONFIG_FILE"
+    jq -n '{"vless-in-8443":{share_link:"vless://11111111-2222-3333-4444-555555555555@192.0.2.10:8443?type=tcp#reuse", name:"复用入口", variant:"vless-reality"}}' > "$MAIN_METADATA_FILE"
+    printf '{}\n' > "$ARGO_METADATA_FILE"
+    printf '[]\n' > "$WARP_NODES_FILE"
+    rm -rf "$SINGBOX_DIR/.transactions"
+    RELAY_TX_ACTIVE=""
+    RELAY_TX_BLOCKED=0
+}
+
+seed_reuse_fixture
+check "可复用节点出现在候选里" "yes" \
+    "$(_relay_reusable_inbounds | grep -q '^vless-in-8443' && echo yes || echo no)"
+check "候选带名称与分享链接" "复用入口" "$(_relay_reusable_inbounds | cut -f4)"
+check "候选记录真实协议类型" "vless" "$(_relay_reusable_inbounds | cut -f2)"
+
+# 回环监听的普通节点客户端连不上，直接排除。
+jq --argjson n "$(jq -c '.inbounds[0] | .tag="vless-in-9443" | .listen="127.0.0.1" | .listen_port=9443' "$MAIN_CONFIG_FILE")" \
+    '.inbounds += [$n]' "$MAIN_CONFIG_FILE" > "$WORK/t.json" && mv "$WORK/t.json" "$MAIN_CONFIG_FILE"
+check "回环监听节点被排除" "" "$(_relay_reusable_inbounds | awk -F'\t' '$1=="vless-in-9443"')"
+
+# Argo 节点固定监听回环，但客户端经隧道进来，必须允许复用。
+jq --argjson n '{"type":"vless","tag":"argo-vless-ws-8080","listen":"127.0.0.1","listen_port":8080,
+    "users":[{"uuid":"22222222-3333-4444-5555-666666666666"}],"transport":{"type":"ws","path":"/argo"}}' \
+    '.inbounds += [$n]' "$MAIN_CONFIG_FILE" > "$WORK/t.json" && mv "$WORK/t.json" "$MAIN_CONFIG_FILE"
+jq --arg l 'vless://22222222-3333-4444-5555-666666666666@argo.example.com:443?type=ws#argo' \
+    --arg n 'Argo 复用入口' \
+    '. + {"argo-vless-ws-8080":{share_link:$l, name:$n}}' "$ARGO_METADATA_FILE" > "$WORK/t.json" && mv "$WORK/t.json" "$ARGO_METADATA_FILE"
+check "Argo 回环节点允许复用" "yes" \
+    "$(_relay_reusable_inbounds | grep -q '^argo-vless-ws-8080' && echo yes || echo no)"
+
+# 已被路由占用 / 已绑定 WARP / 已在中转配置里的节点都不能再当入口。
+seed_reuse_fixture
+jq '.route.rules += [{"inbound":"vless-in-8443","outbound":"direct"}]' "$MAIN_CONFIG_FILE" > "$WORK/t.json" && mv "$WORK/t.json" "$MAIN_CONFIG_FILE"
+check "被路由占用的节点被排除" "" "$(_relay_reusable_inbounds | awk -F'\t' '$1=="vless-in-8443"')"
+
+seed_reuse_fixture
+printf '%s\n' '["vless-in-8443"]' > "$WARP_NODES_FILE"
+check "已绑定 WARP 的节点被排除" "" "$(_relay_reusable_inbounds | awk -F'\t' '$1=="vless-in-8443"')"
+
+seed_reuse_fixture
+jq '.inbounds += [{"type":"vless","tag":"vless-in-8443","listen":"::","listen_port":8443}]' "$RELAY_CONFIG_FILE" > "$WORK/t.json" && mv "$WORK/t.json" "$RELAY_CONFIG_FILE"
+check "已在中转配置里的节点被排除" "" "$(_relay_reusable_inbounds | awk -F'\t' '$1=="vless-in-8443"')"
+
+seed_reuse_fixture
+printf '{}\n' > "$MAIN_METADATA_FILE"
+check "没有分享链接的节点被排除" "" "$(_relay_reusable_inbounds | awk -F'\t' '$1=="vless-in-8443"')"
+
+echo '== 复用链路的身份标记 =='
+seed_reuse_fixture
+printf '{}\n' > "$RELAY_AUX_DIR/relay_links.json"
+check "历史链路缺字段按自建处理" "yes" \
+    "$(_relay_link_inbound_owned "hysteria2-in-8443" && echo yes || echo no)"
+printf '%s\n' '{"hysteria2-in-8443":{"node_name":"旧链路"}}' > "$RELAY_AUX_DIR/relay_links.json"
+check "旧记录没有 inbound_owned 仍按自建" "yes" \
+    "$(_relay_link_inbound_owned "hysteria2-in-8443" && echo yes || echo no)"
+printf '%s\n' '{"vless-in-8443":{"inbound_owned":false}}' > "$RELAY_AUX_DIR/relay_links.json"
+check "复用记录标记为非自建" "no" \
+    "$(_relay_link_inbound_owned "vless-in-8443" && echo yes || echo no)"
+
+echo '== 复用链路写入与清理 =='
+seed_reuse_fixture
+printf '{}\n' > "$RELAY_AUX_DIR/relay_links.json"
+reuse_out='{"type":"vless","tag":"TEMP_TAG","server":"192.0.2.20","server_port":20000,"uuid":"33333333-4444-5555-6666-777777777777"}'
+printf '2\n1\n' | _finalize_relay_setup "$reuse_out" > "$WORK/reuse.log" 2>&1; rc=$?
+[ "$rc" -eq 0 ] || sed -n '1,30p' "$WORK/reuse.log" >&2
+check_rc "复用入口创建成功" 0 "$rc"
+check "不新增入口 inbound" "0" "$(jq '.inbounds | length' "$RELAY_CONFIG_FILE")"
+check "落地出口已写入" "relay-out-8443" "$(jq -r '.outbounds[0].tag' "$RELAY_CONFIG_FILE")"
+check "路由指向复用入口" "vless-in-8443" "$(jq -r '.route.rules[0].inbound' "$RELAY_CONFIG_FILE")"
+check "链路记录标记非自建" "false" "$(jq -r '."vless-in-8443".inbound_owned' "$RELAY_AUX_DIR/relay_links.json")"
+check "链路记录标记复用" "true" "$(jq -r '."vless-in-8443".entry_reused' "$RELAY_AUX_DIR/relay_links.json")"
+check "链路记录来源为主配置" "main" "$(jq -r '."vless-in-8443".entry_source' "$RELAY_AUX_DIR/relay_links.json")"
+check "链路记录入口 tag" "vless-in-8443" "$(jq -r '."vless-in-8443".entry_tag' "$RELAY_AUX_DIR/relay_links.json")"
+check "主配置节点保持不动" "1" "$(jq '.inbounds | length' "$MAIN_CONFIG_FILE")"
+
+# 删除复用链路只能摘路由，不能动主配置节点。
+printf '1\n' | _delete_relay > "$WORK/del.log" 2>&1; rc=$?
+check_rc "删除复用链路成功" 0 "$rc"
+check "删除后主配置节点仍在" "1" "$(jq '.inbounds | length' "$MAIN_CONFIG_FILE")"
+check "删除后路由已清空" "0" "$(jq '.route.rules | length' "$RELAY_CONFIG_FILE")"
+check "删除后出口已清空" "0" "$(jq '[.outbounds[] | select(.tag | startswith("relay-out-"))] | length' "$RELAY_CONFIG_FILE")"
+check "删除后链路记录消失" "false" "$(jq 'has("vless-in-8443")' "$RELAY_AUX_DIR/relay_links.json")"
+
+# 清空全部同样保留主配置节点与它的证书。
+seed_reuse_fixture
+printf '{}\n' > "$RELAY_AUX_DIR/relay_links.json"
+printf 'reuse-cert\n' > "$RELAY_AUX_DIR/vless-in-8443.pem"
+printf '2\n1\n' | _finalize_relay_setup "$reuse_out" > "$WORK/reuse2.log" 2>&1
+_clear_all_relays > "$WORK/clear.log" 2>&1; rc=$?
+[ "$rc" -eq 0 ] || sed -n '1,30p' "$WORK/clear.log" >&2
+check_rc "清空全部成功" 0 "$rc"
+check "清空后主配置节点仍在" "1" "$(jq '.inbounds | length' "$MAIN_CONFIG_FILE")"
+check "清空后主节点证书未被删除" "reuse-cert" "$(cat "$RELAY_AUX_DIR/vless-in-8443.pem")"
+check "清空后中转配置为空" "0" "$(jq '[.inbounds, .outbounds, .route.rules] | map(length) | add' "$RELAY_CONFIG_FILE")"
+
 printf '\n'
 if [ "$fail" -eq 0 ]; then
     echo "全部通过"
