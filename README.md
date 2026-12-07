@@ -2,7 +2,7 @@
 
 一套面向 Linux 服务器的 sing-box + Xray 双核心管理脚本，提供节点创建、服务管理、落地/中转、第三方节点导入、端口转发、Argo 隧道和 Clash/Mihomo 配置输出。
 
-当前文档按以下脚本版本整理：`singbox.sh v126`、`advanced_relay.sh v24`、`xray_manager.sh v3.1.5`。
+当前文档按以下脚本版本整理：`singbox.sh v127`、`advanced_relay.sh v25`、`xray_manager.sh v3.1.5`。
 
 > 脚本需要 root 权限。请仅在拥有管理权或明确授权的服务器和网络中使用。
 
@@ -652,7 +652,7 @@ Xray 与 sing-box 使用独立的服务和 JSON 配置，但共享 `/usr/local/e
 
 - 生成中转入口后立即自检「中转机 → 落地机」一跳：从 `relay.json` 取出刚写入的落地 outbound，生成只含该 outbound 的临时配置（环回 SOCKS 入口 + `route.final` 指向它，不留 `direct` 兜底），临时拉起独立核心并经 SOCKS 探一次固定端点。
 - 自检不通过则整笔回滚 `relay.json`、`relay_links.json`、`clash.yaml`、入口证书与端口跳跃规则，并再重启一次让进程回到原配置。此前只校验配置与重启结果，落地端口未放行、SNI/公钥不匹配、落地协议不支持 UDP 等失败都要用户事后排查。
-- 自检只覆盖「中转机 → 落地机」；入口侧可用性仍需客户端实测。`SINGBOXLITE_RELAY_PROBE=0` 可跳过自检，`RELAY_PROBE_URL` 可替换探测端点。
+- 自检只覆盖「中转机 → 落地机」，且探测走 SOCKS 的 TCP CONNECT，UDP-only 落地不在覆盖范围内；入口侧可用性仍需客户端实测。`SINGBOXLITE_RELAY_PROBE=0` 可跳过自检，`RELAY_PROBE_URL` 可替换探测端点。
 - 新增 `tests/test_relay_chain.sh`（替身核心与 curl，不依赖外网与真实端口）并接入 CI；`advanced_relay.sh` 递增到 v23，`SCRIPT_VERSION` 递增到 125。
 
 ### v126：中转 Token 凭据作用域化
@@ -663,3 +663,13 @@ Xray 与 sing-box 使用独立的服务和 JSON 配置，但共享 `/usr/local/e
 - 事务恢复新增 `landing` 类型，快照覆盖 `config.json` 与 `relay_tokens.json`；`_atomic_modify_json` 支持透传 jq 参数。
 - 新增 `tests/test_relay_scope.sh`（61 项断言，覆盖凭据形状、绑定、回滚、撤销、信封兼容与流程结构）并接入 CI。
 - `advanced_relay.sh` 菜单版本 v24，`singbox.sh` v126。
+
+### v127：修复中转凭据作用域的四处缺陷
+
+- 修复 `[4] 查看中转链路` 序号跳号：合并时 `_view_relays` 多留了一份分隔线与 `((i++))`，列表编号变成 1/3/5。
+- 修复 `[5] 删除中转路由` 里 `node_name_yaml` 对同一字段查询两次（无行为影响，但每次删除多一次 jq）。
+- 生成 Token 前先判定协议能否构造 outbound：此前只要 inbound 带 `users[]` 就先追加专属用户，遇到不在出站构造器清单内的协议会在绑定之后才失败，落地侧留下一条已进台账却没有对应 Token 的凭据。
+- 绑定后若载荷构造、口令生成或加密任一步失败，自动回收刚追加的专属用户与台账记录；此前要用户自己去 `[9]` 翻出来撤销。
+- `tests/test_relay_scope.sh` 增加 `landing` 快照的真实恢复断言，替换掉「源码里有没有这行字」的检查。
+- 文档同步：`docs/relay-chain-architecture.md` 的版本号、台账文件名（`relay_tokens.json`）、撤销方式（落地机 `[9]` 手动，非删除链路时自动）与批次表状态；README v125 条目补充「自检只经 TCP CONNECT，不覆盖 UDP-only 落地」。
+- `advanced_relay.sh` 菜单版本 v25，`singbox.sh` v127。
