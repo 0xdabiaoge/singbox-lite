@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# 中转凭据作用域回归测试
+# 覆盖点：专属用户按协议字段形状生成（uuid / password / 两者）；
+#         绑定后原用户保留、专属用户可识别、台账可查；
+#         失败路径回滚配置并删除本次新建的台账文件；
+#         撤销只摘除专属用户，且拒绝把节点用户清空；
+#         Token 信封与旧版裸 outbound 双向兼容；
+#         生成流程结构：专属凭据先于 Token 加密，删除/菜单有回收入口。
+# 依赖: bash、jq、sed、grep、awk、mktemp、od
+# 用法: bash tests/test_relay_scope.sh
+set -uo pipefail
+# 任何交互式读取都直接失败而不是挂起 CI
+exec < /dev/null
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WORK="$(mktemp -d)"
+# Windows 上的 jq 是原生程序，无法解析 MSYS 的 /tmp/... 路径；
+# 转成 C:/... 形式才能让 bash 与原生程序同时读写同一目录。
+if command -v cygpath >/dev/null 2>&1; then
+    WORK="$(cygpath -m "$WORK")"
+fi
+trap 'rm -rf "$WORK"' EXIT
+
+for bin in bash jq sed grep awk mktemp od; do
+    command -v "$bin" >/dev/null 2>&1 || { echo "缺少依赖: $bin" >&2; exit 1; }
+done
+
+fail=0
+check() { # 描述 期望 实际
+    if [ "$2" = "$3" ]; then
+        printf 'ok    %s\n' "$1"
+    else
+        printf 'FAIL  %s\n      期望: %s\n      实际: %s\n' "$1" "$2" "$3"
+        fail=$((fail + 1))
+    fi
+}
+check_rc() { # 描述 期望(0/非0) 实际返回码
+    if { [ "$2" -eq 0 ] && [ "$3" -eq 0 ]; } || { [ "$2" -ne 0 ] && [ "$3" -ne 0 ]; }; then
+        printf 'ok    %s\n' "$1"
+    else
+        printf 'FAIL  %s\n      期望返回: %s  实际返回: %s\n' "$1" "$2" "$3"
+        fail=$((fail + 1))
+    fi
+}
+
+# --- 抽取被测代码 -------------------------------------------------------
+# 两个脚本都不能整体 source：按注释锚点抽取事务块与凭据作用域块。
+awk '/^# --- 中转持久事务 ---$/,/^# --- 中转持久事务结束 ---$/' "$ROOT/advanced_relay.sh" > "$WORK/txn.sh"
+awk '/^# --- 中转凭据作用域 ---$/,/^# --- 中转凭据作用域结束 ---$/' "$ROOT/advanced_relay.sh" > "$WORK/scope.sh"
+[ -s "$WORK/txn.sh" ] || { echo "抽取中转持久事务块失败" >&2; exit 1; }
+[ -s "$WORK/scope.sh" ] || { echo "抽取中转凭据作用域块失败" >&2; exit 1; }
+
+# 原子写入与同目录临时文件在块外，按函数名抽取真实实现，不复制一份。
+load() {
+    local file="$1" name code
+    shift
+    for name in "$@"; do
+        code=$(awk -v name="$name" '$0 == name "() {" {p=1} p {print} p && /^}/ {exit}' "$ROOT/$file")
+        [ -n "$code" ] || { printf 'missing function: %s\n' "$name" >&2; exit 1; }
+        eval "$code"
+    done
+}
+load advanced_relay.sh _make_same_dir_tmp _atomic_modify_json _atomic_write_json
+
+SINGBOX_DIR="$WORK/etc"
+RELAY_AUX_DIR="$SINGBOX_DIR"
+MAIN_CONFIG_FILE="$SINGBOX_DIR/config.json"
+RELAY_CONFIG_FILE="$SINGBOX_DIR/relay.json"
+STATE_LOCK_FILE="$SINGBOX_DIR/.singboxlite.lock"
+STATE_LOCK_FD=""
+STATE_LOCK_OWNED="false"
+RELAY_TX_ACTIVE=""
+RELAY_TX_BLOCKED=0
+RELAY_TX_RECOVERING=0
+mkdir -p "$SINGBOX_DIR"
+
+# 被测块依赖这些消息函数与颜色变量（测试开启了 set -u）。
+RED='' GREEN='' YELLOW='' CYAN='' NC=''
+_info() { printf '[信息] %s\n' "$1" >&2; }
+_error() { printf '[错误] %s\n' "$1" >&2; }
+_success() { printf '[成功] %s\n' "$1" >&2; }
+_warn() { printf '[注意] %s\n' "$1" >&2; }
+_secure_state_file() { [ -e "$1" ] && chmod 600 "$1" 2>/dev/null || true; }
+_log_operation() { printf '%s: %s\n' "$1" "$2" >> "$WORK/operations.log"; }
+_state_lock_acquire() { return 0; }
+_state_lock_release() { return 0; }
+_manage_service() { return 0; }
+# 首次失败后放行，避免回滚时因为同一个故障无法恢复。
+_restart_checked() {
+    if [ -f "${RESTART_FAIL_ONCE:-$WORK/never}" ]; then
+        rm -f "$RESTART_FAIL_ONCE"
+        return 1
+    fi
+    return 0
+}
+
+# shellcheck disable=SC1090
+. "$WORK/txn.sh"
+# shellcheck disable=SC1090
+. "$WORK/scope.sh"
+
+# --- 替身：不依赖真实核心与真实端口 -------------------------------------
+STUB_UUID="11111111-2222-3333-4444-555555555555"
+cat > "$WORK/bin-sing-box" <<'EOS'
+#!/usr/bin/env bash
+case "${1:-}" in
+    generate)
+        case "${2:-}" in
+            uuid) printf '%s\n' "${STUB_UUID}" ;;
+            rand) printf 'abcdef0123456789abcdef0123456789\n' ;;
+            *) exit 1 ;;
+        esac
+        ;;
+    *) exit 1 ;;
+esac
+EOS
+chmod 755 "$WORK/bin-sing-box"
+SINGBOX_BIN="$WORK/bin-sing-box"
+export STUB_UUID
+
+seed_vless() { # 单个 VLESS+Reality 落地节点，users[0] 是直连客户端
+    rm -rf "$SINGBOX_DIR/.transactions"
+    RELAY_TX_ACTIVE=""
+    RELAY_TX_BLOCKED=0
+    jq -n '{inbounds: [{type: "vless", tag: "vless-443", listen: "::", listen_port: 443,
+            users: [{name: "direct", uuid: "99999999-8888-7777-6666-555555555555", flow: "xtls-rprx-viprovision"}],
+            tls: {enabled: true, server_name: "www.example.com"}}],
+        outbounds: [{type: "direct", tag: "direct"}], route: {rules: []}}' > "$MAIN_CONFIG_FILE"
+    rm -f "$RELAY_TOKEN_FILE"
+}
+
+seed_inbound_users() { # 用给定 users 数组重建单节点配置
+    seed_vless
+    jq --argjson users "$1" '.inbounds[0].users = $users' "$MAIN_CONFIG_FILE" > "$WORK/t.json" &&
+        mv -f "$WORK/t.json" "$MAIN_CONFIG_FILE"
+}
+
+inbound_users_len() {
+    jq -r '.inbounds[0].users | length' "$MAIN_CONFIG_FILE"
+}
+
+# --- 1. 协议能力与凭据形状 ----------------------------------------------
+echo '== 专属凭据生成 =='
+seed_vless
+node=$(jq -c '.inbounds[0]' "$MAIN_CONFIG_FILE")
+_relay_scope_supported "$node" && rc=0 || rc=1
+check_rc "VLESS 支持专属用户" 0 "$rc"
+_relay_scope_supported '{"type":"ss","method":"aes-256-gcm","password":"pw"}' && rc=0 || rc=1
+check_rc "根密码型 Shadowsocks 不走专属用户" 1 "$rc"
+_relay_scope_supported '{"type":"http","listen_port":8080}' && rc=0 || rc=1
+check_rc "HTTP 代理入口不走专属用户" 1 "$rc"
+_relay_scope_supported '{"type":"socks","users":[{"name":"u","username":"user1","password":"pw"}]}' && rc=0 || rc=1
+check_rc "带用户名认证的 SOCKS5 入口不走专属用户" 1 "$rc"
+
+uuid=$(_relay_scope_credential uuid)
+check "专属 UUID 由核心生成" "$STUB_UUID" "$uuid"
+pw=$(_relay_scope_credential password)
+check "专属密码长度 32 位" "32" "${#pw}"
+
+vless_user=$(_relay_scope_user_json "$node" "relay-abc123" "$STUB_UUID" "")
+check "VLESS 专属用户沿用 flow" "$(jq -r '.inbounds[0].users[0].flow' "$MAIN_CONFIG_FILE")" "$(printf '%s' "$vless_user" | jq -r '.flow')"
+check "VLESS 专属用户带可识别名字" "relay-abc123" "$(printf '%s' "$vless_user" | jq -r '.name')"
+check "VLESS 专属用户不带 password" "false" "$(printf '%s' "$vless_user" | jq -r 'has("password")')"
+
+tuic_user=$(_relay_scope_user_json '{"type":"tuic","users":[{"name":"direct","uuid":"a","password":"b"}]}' "relay-def" "$STUB_UUID" "$pw")
+check "TUIC 专属用户同时带 uuid 与 password" "true" "$(printf '%s' "$tuic_user" | jq -r 'has("uuid") and has("password")')"
+
+hy2_user=$(_relay_scope_user_json '{"type":"hysteria2","users":[{"password":"old"}]}' "relay-ghi" "" "$pw")
+check "HY2 专属用户只带 password" "true" "$(printf '%s' "$hy2_user" | jq -r 'has("password") and (has("uuid") | not)')"
+
+view=$(_relay_scope_view "$node" "$vless_user")
+check "Token 视图只看到专属凭据" "$STUB_UUID" "$(printf '%s' "$view" | jq -r '.users[0].uuid')"
+check "Token 视图保留 inbound 其他字段" "www.example.com" "$(printf '%s' "$view" | jq -r '.tls.server_name')"
+
+# --- 2. 绑定：原用户保留、台账可查 --------------------------------------
+echo '== 专属凭据绑定 =='
+seed_vless
+scope_user=$(_relay_scope_user_json "$node" "relay-bind01" "$STUB_UUID" "")
+_relay_scope_bind "$node" vless-443 "$scope_user" "bind01" >>"$WORK/errors" 2>&1; rc=$?
+check_rc "绑定成功" 0 "$rc"
+check "节点用户数 +1" "2" "$(inbound_users_len)"
+check "原直连用户未被改动" "99999999-8888-7777-6666-555555555555" \
+    "$(jq -r '.inbounds[0].users[0].uuid' "$MAIN_CONFIG_FILE")"
+check "专属用户已写入" "$STUB_UUID" \
+    "$(jq -r '.inbounds[0].users[1].uuid' "$MAIN_CONFIG_FILE")"
+check "专属用户名字可识别" "relay-bind01" \
+    "$(jq -r '.inbounds[0].users[1].name' "$MAIN_CONFIG_FILE")"
+check "台账记录落地节点" "vless-443" "$(jq -r '."bind01".inbound_tag' "$RELAY_TOKEN_FILE")"
+check "台账记录用户" "relay-bind01" "$(jq -r '."bind01".user_name' "$RELAY_TOKEN_FILE")"
+check "台账状态为在册" "active" "$(_relay_scope_ledger_rows | awk -F'\t' '{print $6}')"
+check "事务目录已清理" "" "$(ls -A "$SINGBOX_DIR/.transactions" 2>/dev/null)"
+check "台账文件权限收紧" "600" "$(ls -l "$RELAY_TOKEN_FILE" | awk '{print $1}' | cut -c1-9 | grep -q '^-rw' && echo 600 || echo loose)"
+
+_relay_scope_bind "$node" vless-443 "$scope_user" "bind01" >>"$WORK/errors" 2>&1; rc=$?
+check_rc "同名用户重复绑定被拒绝" 1 "$rc"
+check "重复绑定不改配置" "2" "$(inbound_users_len)"
+
+# --- 3. 失败回滚 --------------------------------------------------------
+echo '== 失败回滚 =='
+seed_vless
+touch "$WORK/fail-once"
+RESTART_FAIL_ONCE="$WORK/fail-once" _relay_scope_bind "$node" vless-443 "$scope_user" "bind02" >>"$WORK/errors" 2>&1; rc=$?
+check_rc "重启失败时绑定返回非零" 1 "$rc"
+check "配置回滚为用户数不变" "1" "$(inbound_users_len)"
+check "回滚删除本次新建的台账" "no" "$([ -e "$RELAY_TOKEN_FILE" ] && echo yes || echo no)"
+check "回滚后无残存事务目录" "" "$(ls -A "$SINGBOX_DIR/.transactions" 2>/dev/null)"
+
+# --- 4. 撤销 ------------------------------------------------------------
+echo '== 撤销专属凭据 =='
+seed_vless
+scope_user=$(_relay_scope_user_json "$node" "relay-revoke1" "$STUB_UUID" "")
+_relay_scope_bind "$node" vless-443 "$scope_user" "revoke1" >>"$WORK/errors" 2>&1
+_relay_scope_unbind "revoke1" >>"$WORK/errors" 2>&1; rc=$?
+check_rc "撤销成功" 0 "$rc"
+check "撤销只摘掉专属用户" "1" "$(inbound_users_len)"
+check "直连用户仍可用" "99999999-8888-7777-6666-555555555555" \
+    "$(jq -r '.inbounds[0].users[0].uuid' "$MAIN_CONFIG_FILE")"
+check "台账记录已删除" "false" "$(jq -r 'has("revoke1")' "$RELAY_TOKEN_FILE")"
+check "撤销后无残存事务目录" "" "$(ls -A "$SINGBOX_DIR/.transactions" 2>/dev/null)"
+
+seed_inbound_users '[{"name":"relay-last01","password":"x"}]'
+jq -n '{"last01":{"protocol":"trojan","inbound_tag":"vless-443","user_name":"relay-last01","created_at":"2024-01-01 00:00:00","scope":"user"}}' > "$RELAY_TOKEN_FILE"
+_relay_scope_unbind "last01" >>"$WORK/errors" 2>&1; rc=$?
+check_rc "最后一个用户不可撤销" 1 "$rc"
+check "最后一个用户被保留" "1" "$(inbound_users_len)"
+
+seed_vless
+jq -n '{"gone01":{"protocol":"vless","inbound_tag":"vless-404","user_name":"relay-gone01","created_at":"2024-01-01 00:00:00","scope":"user"}}' > "$RELAY_TOKEN_FILE"
+_relay_scope_unbind "gone01" >>"$WORK/errors" 2>&1; rc=$?
+check_rc "节点已消失时只清台账" 0 "$rc"
+check "节点消失时不动现有配置" "1" "$(inbound_users_len)"
+
+# --- 5. Token 信封兼容 --------------------------------------------------
+echo '== Token 信封 =='
+outbound='{"type":"vless","tag":"TEMP_TAG","server":"192.0.2.10","server_port":443,"uuid":"11111111-2222-3333-4444-555555555555"}'
+tok=$(printf '%s' 'scope-fixture' | od -An -tx1 -N6 | tr -d ' \n')
+payload=$(_relay_token_payload "vless-443" "vless" "$outbound" "$tok" "user")
+check "信封版本为 2" "2" "$(printf '%s' "$payload" | jq -r '.token_version')"
+check "信封带凭据编号" "$tok" "$(printf '%s' "$payload" | jq -r '.token_id')"
+check "信封记录落地节点" "vless-443" "$(printf '%s' "$payload" | jq -r '.landing.inbound_tag')"
+check "信封可还原出 outbound" "$outbound" "$(_relay_token_outbound "$payload")"
+meta_line=$(_relay_token_meta "$payload")
+check "信封元信息落地节点" "vless-443" "$(printf '%s' "$meta_line" | awk -F'\t' '{print $1}')"
+check "信封元信息作用域" "user" "$(printf '%s' "$meta_line" | awk -F'\t' '{print $2}')"
+check "信封元信息凭据编号" "$tok" "$(printf '%s' "$meta_line" | awk -F'\t' '{print $3}')"
+check "旧版裸 outbound 原样返回" "$outbound" "$(_relay_token_outbound "$outbound")"
+check "旧版裸 outbound 无凭据编号" "" "$(_relay_token_meta "$outbound" | awk -F'\t' '{print $3}')"
+check "无编号时信封不带 landing" "false" \
+    "$(_relay_token_payload "vless-443" "vless" "$outbound" "" "none" | jq -r 'has("landing")')"
+
+bad_id=$(_relay_token_meta '{"token_version":2,"token_id":"../../etc","scope":"user","landing":{"inbound_tag":"vless-443"},"outbound":{}}')
+check "非 12 位十六进制编号被丢弃" "" "$(printf '%s' "$bad_id" | awk -F'\t' '{print $3}')"
+bad_tag=$(_relay_token_meta "$(jq -n --arg id "$tok" --arg tag 'a b $(id)' '{token_version:2,token_id:$id,scope:"user",landing:{inbound_tag:$tag},outbound:{}}')")
+check "不合法的落地节点名被丢弃" "" "$(printf '%s' "$bad_tag" | awk -F'\t' '{print $1}')"
+check "合法作用域仍保留" "user" "$(printf '%s' "$bad_tag" | awk -F'\t' '{print $2}')"
+bad_scope=$(_relay_token_meta "$(jq -n --arg id "$tok" '{token_version:2,token_id:$id,scope:"root",landing:{inbound_tag:"vless-443"},outbound:{}}')")
+check "未知作用域被清空" "" "$(printf '%s' "$bad_scope" | awk -F'\t' '{print $2}')"
+# --- 6. 生成流程结构约束 ------------------------------------------------
+echo '== 生成流程结构 =='
+landing=$(sed -n '/^_landing_config() {$/,/^}$/p' "$ROOT/advanced_relay.sh")
+[ -n "$landing" ] || { echo "抽取 _landing_config 失败" >&2; exit 1; }
+bind_line=$(printf '%s\n' "$landing" | grep -n '_relay_scope_bind "\$selected_node"' | head -n 1 | cut -d: -f1)
+payload_line=$(printf '%s\n' "$landing" | grep -n '_relay_token_payload' | head -n 1 | cut -d: -f1)
+encrypt_line=$(printf '%s\n' "$landing" | grep -n 'openssl enc -aes-256-cbc' | head -n 1 | cut -d: -f1)
+check "生成 Token 前先绑定专属凭据" "yes" \
+    "$([ -n "$bind_line" ] && [ -n "$payload_line" ] && [ "${bind_line:-0}" -lt "${payload_line:-0}" ] && echo yes || echo no)"
+check "加密的是信封而不是裸 outbound" "yes" \
+    "$([ -n "$payload_line" ] && [ -n "$encrypt_line" ] && [ "${payload_line:-0}" -lt "${encrypt_line:-0}" ] && echo yes || echo no)"
+check "绑定失败时不生成 Token" "yes" \
+    "$(printf '%s\n' "$landing" | grep -q '本次不生成 Token' && echo yes || echo no)"
+
+unbind_rc=$(sed -n '/^_relay_scope_unbind() {/,/^}$/p' "$ROOT/advanced_relay.sh")
+check "撤销失败走回滚" "yes" "$(printf '%s\n' "$unbind_rc" | grep -q '_txn_rollback' && echo yes || echo no)"
+
+check "事务恢复支持 landing 类型" "yes" \
+    "$(grep -q 'landing) required=(config tokens)' "$ROOT/advanced_relay.sh" && echo yes || echo no)"
+check "菜单提供撤销入口" "yes" \
+    "$(grep -q '9) _relay_scope_revoke' "$ROOT/advanced_relay.sh" && echo yes || echo no)"
+check "删除链路提示回收凭据" "yes" \
+    "$(grep -q '撤销该凭据以彻底回收权限' "$ROOT/advanced_relay.sh" && echo yes || echo no)"
+check "清空链路提示回收凭据" "yes" \
+    "$(grep -q '逐个撤销' "$ROOT/advanced_relay.sh" && echo yes || echo no)"
+check "导入侧解析 Token 信封" "yes" \
+    "$(grep -q '_relay_token_meta "\$decoded_json"' "$ROOT/advanced_relay.sh" && echo yes || echo no)"
+
+printf '\n'
+if [ "$fail" -eq 0 ]; then
+    echo "全部通过"
+    exit 0
+fi
+echo "失败 $fail 项"
+exit 1

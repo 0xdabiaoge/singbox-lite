@@ -550,6 +550,7 @@ _save_nftables_rules() {
 # 原子修改 JSON (与主脚本 singbox.sh 保持一致，不静默吞掉 jq 错误)
 _atomic_modify_json() {
     local file="$1" filter="$2"
+    shift 2
     [ "${RELAY_TX_BLOCKED:-0}" = 0 ] || return 1
     [ ! -f "$file" ] && return 1
     local acquired="false" tmp rc=0
@@ -558,7 +559,7 @@ _atomic_modify_json() {
         acquired="true"
     fi
     tmp=$(_make_same_dir_tmp "$file") || rc=1
-    if [ "$rc" -eq 0 ] && jq "$filter" "$file" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$file"; then
+    if [ "$rc" -eq 0 ] && jq "$filter" "$@" "$file" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$file"; then
         :
     else
         _error "修改JSON失败: $file"
@@ -747,6 +748,7 @@ _txn_restore_state() {
         relay) required=(relay links clash) ;;
         pf) required=(relay pf) ;;
         warp) required=(relay warp-reg warp-rules warp-nodes) ;;
+        landing) required=(config tokens) ;;
         *) return 1 ;;
     esac
     if [ -f "$dir/with-nft" ]; then
@@ -770,7 +772,7 @@ _txn_restore_state() {
         IFS= read -r file < "$path" || { rc=1; continue; }
         if ! _txn_restore_file "$dir" "$key" "$file"; then
             rc=1
-            case "$key" in relay|asset-*) config_rc=1 ;; esac
+            case "$key" in relay|config|asset-*) config_rc=1 ;; esac
         fi
     done
     _txn_restore_nft "$dir" || rc=1
@@ -1825,6 +1827,278 @@ _check_root() {
     fi
 }
 
+# --- 中转凭据作用域 ---
+# 落地侧不再把节点自身凭据塞进 Token：生成 Token 时给目标 inbound 追加一个专属用户，
+# Token 只携带这个用户的凭据。撤销一条链路只摘掉对应用户，直连客户端凭据不受影响。
+# 协议无关：专属用户的字段形状直接沿用该 inbound 现有 users[0]（uuid / password / 两者），
+# 因此后续新增协议只要 inbound 支持 users[] 就自动可用，无需在这里再写一份协议分支。
+RELAY_TOKEN_FILE="${RELAY_AUX_DIR}/relay_tokens.json"
+
+_relay_scope_supported() { # inbound JSON
+    printf '%s' "$1" | jq -e '
+        (.users | type) == "array" and (.users | length) > 0
+        and ((.users[0] | has("uuid")) or (.users[0] | has("password")))
+        and ((.users[0] | has("username")) | not)' >/dev/null 2>&1
+}
+
+_relay_scope_token_id() {
+    local id
+    id=$(od -An -tx1 -N6 /dev/urandom 2>/dev/null | tr -d ' \n')
+    [[ "$id" =~ ^[0-9a-f]{12}$ ]] || return 1
+    printf '%s' "$id"
+}
+
+_relay_scope_user_name() { printf 'relay-%s' "$1"; }
+
+_relay_scope_credential() { # uuid|password
+    local out=""
+    case "$1" in
+        uuid)
+            out=$("$SINGBOX_BIN" generate uuid 2>/dev/null) || return 1
+            [[ "$out" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$ ]] || return 1
+            ;;
+        password)
+            out=$("$SINGBOX_BIN" generate rand --hex 16 2>/dev/null) || return 1
+            [[ "$out" =~ ^[0-9A-Fa-f]{32}$ ]] || return 1
+            ;;
+        *) return 1 ;;
+    esac
+    printf '%s' "$out"
+}
+
+_relay_scope_user_json() { # inbound JSON 用户名称 专属UUID 专属密码
+    printf '%s' "$1" | jq -c --arg n "$2" --arg u "$3" --arg pw "$4" '
+        (.users[0] // {}) as $t
+        | if ($t | has("uuid")) and ($t | has("password")) then $t + {name: $n, uuid: $u, password: $pw}
+          elif ($t | has("uuid")) then $t + {name: $n, uuid: $u}
+          elif ($t | has("password")) then $t + {name: $n, password: $pw}
+          else empty end'
+}
+
+_relay_scope_view() { # inbound JSON 专属用户 JSON
+    printf '%s' "$1" | jq -c --argjson u "$2" '.users[0] = $u'
+}
+
+_relay_token_payload() { # 落地节点 tag 协议 outbound JSON 凭据编号 作用域
+    jq -n --arg tag "$1" --arg proto "$2" --argjson ob "$3" --arg id "$4" --arg scope "$5" '
+        {token_version: 2, outbound: $ob}
+        | if $id != "" then .token_id = $id | .landing = {inbound_tag: $tag, protocol: $proto} else . end
+        | if $scope != "" then .scope = $scope else . end'
+}
+
+# 兼容旧版 Token：旧版解密后就是 outbound 本体，没有信封。
+_relay_token_outbound() {
+    printf '%s' "$1" | jq -c 'if (.token_version? // 0) == 2 and ((.outbound | type) == "object") then .outbound else . end'
+}
+
+_relay_token_meta() { # 解密后的 Token JSON -> 落地节点<TAB>作用域<TAB>凭据编号
+    # Token 由对端生成：只有形状合法的值才继续往下走，避免把任意文本带进台账与终端。
+    local raw="" tag="" scope="" id=""
+    raw=$(printf '%s' "$1" | jq -r '
+        if (.token_version? // 0) == 2
+        then [(.landing.inbound_tag // ""), (.scope // ""), (.token_id // "")] | @tsv
+        else ["", "", ""] | @tsv end') || raw=""
+    IFS=$'\t' read -r tag scope id <<< "$raw"
+    [[ "${id:-}" =~ ^[0-9a-f]{12}$ ]] || id=""
+    [[ "${tag:-}" =~ ^[A-Za-z0-9._-]{1,64}$ ]] || tag=""
+    case "${scope:-}" in user|none) ;; *) scope="" ;; esac
+    printf '%s\t%s\t%s' "$tag" "$scope" "$id"
+}
+
+_relay_scope_ledger_rows() { # 编号<TAB>用户<TAB>节点<TAB>协议<TAB>创建时间<TAB>active|stale
+    local tokens="${RELAY_TOKEN_FILE:-}" cfg="{}"
+    [ -s "$tokens" ] || return 0
+    [ -s "$MAIN_CONFIG_FILE" ] && cfg=$(jq -c '.' "$MAIN_CONFIG_FILE" 2>/dev/null)
+    [ -n "$cfg" ] || cfg='{}'
+    jq -r --argjson config "$cfg" '
+        to_entries[]
+        | .key as $id
+        | (.value // {}) as $v
+        | [$id,
+           ($v.user_name // ""),
+           ($v.inbound_tag // ""),
+           ($v.protocol // ""),
+           ($v.created_at // ""),
+           (([$config.inbounds // [] | .[]? | select(.tag == ($v.inbound_tag // "")) | .users[]?
+              | select((.name // "") == ($v.user_name // ""))] | length)
+            | if . > 0 then "active" else "stale" end)]
+        | @tsv' "$tokens" 2>/dev/null
+}
+
+_relay_scope_txn_snapshot() { # 事务目录
+    local dir="$1"
+    _txn_snapshot_file "$dir" config "$MAIN_CONFIG_FILE" &&
+        _txn_snapshot_file "$dir" tokens "$RELAY_TOKEN_FILE" || return 1
+    _txn_activate "$dir" landing
+}
+
+_relay_scope_bind() { # inbound JSON 落地 tag 专属用户 JSON 凭据编号
+    local inbound="$1" tag="$2" user_json="$3" token_id="$4"
+    local user_name="" proto="" record="" txn_dir="" commit_rc=0
+    printf '%s' "$inbound" | jq -e '(.type | type) == "string"' >/dev/null 2>&1 || return 1
+    printf '%s' "$user_json" | jq -e '(.name | type) == "string" and (.name | length) > 0' >/dev/null 2>&1 || return 1
+    user_name=$(printf '%s' "$user_json" | jq -r '.name')
+    proto=$(printf '%s' "$inbound" | jq -r '.type')
+    if ! jq -e --arg tag "$tag" '.inbounds[]? | select(.tag == $tag)' "$MAIN_CONFIG_FILE" >/dev/null 2>&1; then
+        _error "落地节点不存在: $tag"
+        return 1
+    fi
+    if jq -e --arg tag "$tag" --arg n "$user_name" '
+        [.inbounds[]? | select(.tag == $tag) | .users[]? | select((.name // "") == $n)] | length > 0
+    ' "$MAIN_CONFIG_FILE" >/dev/null 2>&1; then
+        _error "落地节点 ${tag} 已存在同名用户: ${user_name}"
+        return 1
+    fi
+
+    _state_lock_acquire || return 1
+    txn_dir=$(_txn_begin) || { _state_lock_release; return 1; }
+    if ! _relay_scope_txn_snapshot "$txn_dir"; then
+        _error "无法创建落地凭据快照"
+        _txn_cleanup "$txn_dir"
+        _state_lock_release
+        return 1
+    fi
+    record=$(jq -n --arg proto "$proto" --arg tag "$tag" --arg name "$user_name" \
+        --arg created "$(date '+%Y-%m-%d %H:%M:%S')" \
+        '{protocol: $proto, inbound_tag: $tag, user_name: $name, created_at: $created, scope: "user"}') || record=""
+    if [ -z "$record" ]; then
+        _error "无法构造凭据台账记录"
+        _txn_rollback "$txn_dir" || true
+        _state_lock_release
+        return 1
+    fi
+    if [ ! -f "$RELAY_TOKEN_FILE" ] && ! _atomic_write_json "$RELAY_TOKEN_FILE" '{}'; then
+        _error "无法初始化凭据台账"
+        _txn_rollback "$txn_dir" || true
+        _state_lock_release
+        return 1
+    fi
+    if ! _atomic_modify_json "$MAIN_CONFIG_FILE" \
+            '.inbounds |= map(if .tag == $tag then .users = ((.users // []) + [$user]) else . end)' \
+            --arg tag "$tag" --argjson user "$user_json" ||
+        ! _atomic_modify_json "$RELAY_TOKEN_FILE" '.[$id] = $record' \
+            --arg id "$token_id" --argjson record "$record" ||
+        ! _restart_checked; then
+        if _txn_rollback "$txn_dir"; then
+            _error "写入中转专属凭据失败，已恢复原配置"
+        fi
+        _state_lock_release
+        return 1
+    fi
+    _secure_state_file "$MAIN_CONFIG_FILE"
+    _secure_state_file "$RELAY_TOKEN_FILE"
+    _txn_finish "$txn_dir" || commit_rc=1
+    _state_lock_release
+    [ "$commit_rc" -eq 0 ] || return 1
+    _log_operation "SCOPE_RELAY_TOKEN" "Inbound: $tag, Protocol: $proto, User: $user_name, Token: $token_id"
+    _success "已为落地节点 ${tag} 追加专属凭据 ${user_name}"
+    return 0
+}
+
+_relay_scope_unbind() { # 凭据编号
+    local id="$1" record="" tag="" name="" remain="" txn_dir="" commit_rc=0
+    local config_changed="false"
+    if [ ! -s "$RELAY_TOKEN_FILE" ]; then
+        _error "凭据台账不存在"
+        return 1
+    fi
+    record=$(jq -c --arg id "$id" '.[$id] // empty' "$RELAY_TOKEN_FILE" 2>/dev/null) || return 1
+    if [ -z "$record" ]; then
+        _error "未找到凭据编号: $id"
+        return 1
+    fi
+    tag=$(printf '%s' "$record" | jq -r '.inbound_tag // ""')
+    name=$(printf '%s' "$record" | jq -r '.user_name // ""')
+
+    _state_lock_acquire || return 1
+    txn_dir=$(_txn_begin) || { _state_lock_release; return 1; }
+    if ! _relay_scope_txn_snapshot "$txn_dir"; then
+        _error "无法创建撤销前快照"
+        _txn_cleanup "$txn_dir"
+        _state_lock_release
+        return 1
+    fi
+
+    if jq -e --arg tag "$tag" '.inbounds[]? | select(.tag == $tag)' "$MAIN_CONFIG_FILE" >/dev/null 2>&1; then
+        remain=$(jq -r --arg tag "$tag" --arg n "$name" '
+            [.inbounds[]? | select(.tag == $tag) | .users[]? | select((.name // "") != $n)] | length' "$MAIN_CONFIG_FILE" 2>/dev/null)
+        if [ "${remain:-0}" -le 0 ]; then
+            _error "节点 ${tag} 撤销后不再保留任何用户，会让该节点整体失效；已取消。"
+            _txn_rollback "$txn_dir" || true
+            _state_lock_release
+            return 1
+        fi
+        if ! _atomic_modify_json "$MAIN_CONFIG_FILE" '
+                .inbounds |= map(if .tag == $tag then .users = [(.users // [])[] | select((.name // "") != $n)] else . end)
+            ' --arg tag "$tag" --arg n "$name"; then
+            _txn_rollback "$txn_dir" || true
+            _state_lock_release
+            return 1
+        fi
+        config_changed="true"
+    else
+        _warn "节点 ${tag} 已不存在，仅清理凭据台账记录。"
+    fi
+
+    if ! _atomic_modify_json "$RELAY_TOKEN_FILE" 'del(.[$id])' --arg id "$id"; then
+        _txn_rollback "$txn_dir" || true
+        _state_lock_release
+        return 1
+    fi
+    if [ "$config_changed" = "true" ] && ! _restart_checked; then
+        if _txn_rollback "$txn_dir"; then
+            _error "撤销中转专属凭据失败，已恢复原配置"
+        fi
+        _state_lock_release
+        return 1
+    fi
+    _secure_state_file "$MAIN_CONFIG_FILE"
+    _secure_state_file "$RELAY_TOKEN_FILE"
+    _txn_finish "$txn_dir" || commit_rc=1
+    _state_lock_release
+    [ "$commit_rc" -eq 0 ] || return 1
+    _log_operation "REVOKE_RELAY_TOKEN" "Inbound: $tag, User: $name, Token: $id"
+    _success "已撤销中转专属凭据 ${name}（编号 ${id}）"
+    return 0
+}
+
+_relay_scope_revoke() {
+    echo -e "\n  ${CYAN}【落地机：撤销中转专属凭据】${NC}"
+    local rows="" id="" user="" tag="" proto="" created="" state="" choice="" confirm=""
+    local i=1
+    local ids=()
+    rows=$(_relay_scope_ledger_rows)
+    if [ -z "$rows" ]; then
+        _info "本机没有已签发的中转专属凭据。"
+        read -p "  按回车键返回..." || true
+        return 0
+    fi
+    while IFS=$'\t' read -r id user tag proto created state; do
+        [ -n "$id" ] || continue
+        local state_label="在册"
+        [ "$state" = "active" ] || state_label="节点或用户已不存在"
+        echo -e "  ${GREEN}[$i]${NC} ${YELLOW}${user}${NC} (${proto})"
+        echo -e "      落地节点: ${tag}  创建: ${created}"
+        echo -e "      状态: ${state_label}"
+        ids+=("$id")
+        ((i++))
+    done <<< "$rows"
+    echo ""
+    echo -e "    ${YELLOW}[0]${NC} 取消"
+    echo ""
+    read -p "  请选择要撤销的凭据序号 [1-$((i-1))]: " choice || return 0
+    if [ -z "$choice" ] || [ "$choice" = "0" ]; then return 0; fi
+    if ! [[ "$choice" =~ ^[1-9][0-9]*$ ]] || [ "$choice" -ge "$i" ]; then
+        _error "无效序号"
+        return 0
+    fi
+    id="${ids[$((choice-1))]}"
+    read -r -p "  撤销后使用该凭据的中转链路会立即断流，确认撤销? (y/N): " confirm || return 0
+    [[ "$confirm" == "y" || "$confirm" == "Y" ]] || return 0
+    _relay_scope_unbind "$id"
+    read -p "  按回车键返回..." || true
+}
+# --- 中转凭据作用域结束 ---
 # --- 1. 落地机配置 (生成 Token) ---
 _landing_config() {
     echo -e "\n  ${CYAN}【落地机：生成全协议 Token】${NC}"
@@ -1924,6 +2198,33 @@ _landing_config() {
     if [ -z "$token_addr" ]; then
         _error "无法获取有效的落地连接地址"
         return 1
+    fi
+
+    # 凭据作用域：只把该链路专属用户的凭据放进 Token，直连客户端凭据不外流。
+    local token_id="" token_scope="none" scope_user_json=""
+    if _relay_scope_supported "$selected_node"; then
+        local scope_uuid="" scope_pw=""
+        token_id=$(_relay_scope_token_id) || { _error "生成凭据编号失败"; return 1; }
+        if printf '%s' "$selected_node" | jq -e '.users[0] | has("uuid")' >/dev/null 2>&1; then
+            scope_uuid=$(_relay_scope_credential uuid) || { _error "生成专属 UUID 失败"; return 1; }
+        fi
+        if printf '%s' "$selected_node" | jq -e '.users[0] | has("password")' >/dev/null 2>&1; then
+            scope_pw=$(_relay_scope_credential password) || { _error "生成专属密码失败"; return 1; }
+        fi
+        scope_user_json=$(_relay_scope_user_json "$selected_node" "$(_relay_scope_user_name "$token_id")" "$scope_uuid" "$scope_pw")
+        if [ -z "$scope_user_json" ]; then
+            _error "无法构造专属凭据"
+            return 1
+        fi
+        _info "正在为落地节点 ${tag} 追加只属于本链路的专属凭据..."
+        if ! _relay_scope_bind "$selected_node" "$tag" "$scope_user_json" "$token_id"; then
+            _error "专属凭据写入失败；为避免留下无法吊销的凭据，本次不生成 Token。"
+            return 1
+        fi
+        selected_node=$(_relay_scope_view "$selected_node" "$scope_user_json")
+        token_scope="user"
+    else
+        _warn "该协议不支持追加专属用户，本次 Token 仍复用节点自身凭据；撤销只能靠修改节点密码。"
     fi
 
     # --- 核心改造：全协议出站(Outbound)构造器 ---
@@ -2083,15 +2384,25 @@ _landing_config() {
     
     if [ -n "$outbound_json" ]; then
         # 密文与解密口令分开展示，避免旧版 ENC:<口令>:<密文> 的伪加密。
-        local passphrase encrypted_token
+        local passphrase encrypted_token token_payload
+        token_payload=$(_relay_token_payload "$tag" "$type" "$outbound_json" "$token_id" "$token_scope") || token_payload=""
+        if [ -z "$token_payload" ]; then
+            _error "Token 载荷构造失败"
+            return
+        fi
         passphrase=$(openssl rand -hex 32) || { _error "生成 Token 口令失败"; return; }
-        encrypted_token=$(printf '%s' "$outbound_json" | openssl enc -aes-256-cbc -pbkdf2 -salt -a -A -pass fd:3 3<<<"$passphrase" 2>/dev/null)
+        encrypted_token=$(printf '%s' "$token_payload" | openssl enc -aes-256-cbc -pbkdf2 -salt -a -A -pass fd:3 3<<<"$passphrase" 2>/dev/null)
         if [ -n "$encrypted_token" ]; then
             local token_final="ENC2:${encrypted_token}"
             echo -e "\n  ${GREEN}成功！全协议加密 Token 已生成:${NC}"
             echo -e "  Token: ${YELLOW}${token_final}${NC}"
             echo -e "  解密口令: ${YELLOW}${passphrase}${NC}\n"
-            _warn "请通过不同渠道传递 Token 与解密口令；二者同时泄露等同于节点凭据泄露。"
+            _warn "请通过不同渠道传递 Token 与解密口令；二者同时泄露等同于该链路凭据泄露。"
+            if [ "$token_scope" = "user" ]; then
+                _info "该 Token 只携带链路专属凭据（编号 ${token_id}）；回收权限请在本机【进阶功能】-> [9] 撤销。"
+            else
+                _warn "本次未使用专属凭据：撤销只能靠修改节点密码，会同时影响直连客户端。"
+            fi
         else
             _error "Token 加密失败；为避免明文泄露，本次不再回退到 Base64"
             return
@@ -2111,12 +2422,15 @@ _cleanup_pending_relay_assets() {
 }
 
 # --- 通用：完成中转配置 (Inbound + Outbound写入) ---
-# 参数: $1=dest_type, $2=dest_addr, $3=dest_port, $4=outbound_json
+# 参数: $1=dest_type, $2=dest_addr, $3=dest_port, $4=outbound_json, $5=凭据编号, $6=作用域, $7=落地节点 tag
 _finalize_relay_setup() {
     local dest_type="$1"
     local dest_addr="$2"
     local dest_port="$3"
     local outbound_json="$4"
+    local token_id="${5:-}"
+    local token_scope="${6:-}"
+    local landing_inbound="${7:-}"
     _relay_write_boundary || return 1
     
     if ! _valid_port "$dest_port" || ! _valid_server_address "$dest_addr"; then
@@ -2468,8 +2782,13 @@ _finalize_relay_setup() {
 
     metadata=$(jq -n --arg link "$link" --arg created "$(date '+%Y-%m-%d %H:%M:%S')" --arg relay_type "$relay_type" \
         --arg landing_type "$dest_label" --arg landing_addr "${dest_addr}:${dest_port}" --arg node_name "$node_name" \
-        --argjson listen_port "$listen_port" --arg hop "${port_range:-}" \
-        '{link:$link,created_at:$created,relay_type:$relay_type,landing_type:$landing_type,landing_addr:$landing_addr,node_name:$node_name,listen_port:$listen_port} | if $hop != "" then .port_hopping=$hop else . end') || true
+        --argjson listen_port "$listen_port" --arg hop "${port_range:-}" --arg token_id "${token_id:-}" \
+        --arg token_scope "${token_scope:-}" --arg landing_inbound "${landing_inbound:-}" \
+        '{link:$link,created_at:$created,relay_type:$relay_type,landing_type:$landing_type,landing_addr:$landing_addr,node_name:$node_name,listen_port:$listen_port}
+         | if $hop != "" then .port_hopping=$hop else . end
+         | if $token_id != "" then .token_id=$token_id else . end
+         | if $token_scope != "" then .token_scope=$token_scope else . end
+         | if $landing_inbound != "" then .landing_inbound=$landing_inbound else . end') || true
     tmp=$(_make_same_dir_tmp "$LINKS_FILE") || true
     if [ -z "$metadata" ] || [ -z "$tmp" ] || ! jq --arg tag "$inbound_tag" --argjson meta "$metadata" '.[$tag] = $meta' "$LINKS_FILE" > "$tmp" \
         || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$LINKS_FILE" || ! _add_node_to_relay_yaml "$proxy_json" \
@@ -2572,6 +2891,24 @@ _relay_config() {
         _warn "检测到旧版未加密 Token，建议在落地机重新生成加密版本。"
     fi
     
+    # 新版 Token 是 {token_version,token_id,scope,landing,outbound} 信封；
+    # 旧版 Token 就是 outbound 本体，两种都必须能导入。
+    local token_meta token_id="" token_scope="" landing_inbound=""
+    token_meta=$(_relay_token_meta "$decoded_json")
+    IFS=$'\t' read -r landing_inbound token_scope token_id <<< "$token_meta"
+    decoded_json=$(_relay_token_outbound "$decoded_json")
+    if [ -z "$decoded_json" ]; then
+        _error "Token 载荷为空。"
+        read -r -p "  按回车键返回..."
+        return
+    fi
+    if [ -n "$token_id" ]; then
+        _info "凭据编号: ${CYAN}${token_id}${NC}（在落地机撤销该凭据时使用）"
+    fi
+    if [ -n "$landing_inbound" ]; then
+        _info "落地节点: ${CYAN}${landing_inbound}${NC} 凭据作用域: ${token_scope:-none}"
+    fi
+    
     local dest_type=$(echo "$decoded_json" | jq -r '.type')
     local dest_addr=$(echo "$decoded_json" | jq -r '.server // .addr')
     local dest_port=$(echo "$decoded_json" | jq -r '.server_port // .port')
@@ -2598,7 +2935,7 @@ _relay_config() {
     fi
     
     if [ -z "$outbound_json" ]; then _error "Token 解析失败"; read -r -p "  按回车键返回..."; return; fi
-    _finalize_relay_setup "$dest_type" "$dest_addr" "$dest_port" "$outbound_json" || { read -r -p "  按回车键返回..."; return 1; }
+    _finalize_relay_setup "$dest_type" "$dest_addr" "$dest_port" "$outbound_json" "$token_id" "$token_scope" "$landing_inbound" || { read -r -p "  按回车键返回..."; return 1; }
 }
 
 # --- 3. 查看中转路由 ---
@@ -2633,6 +2970,7 @@ _view_relays() {
         local landing_info="--"
         local node_name="未知节点"
         local relay_type="--"
+        local token_id=""
         
         if [ -f "$LINKS_FILE" ]; then
             metadata=$(jq -r --arg t "$in_tag" '.[$t] // empty' "$LINKS_FILE")
@@ -2642,6 +2980,7 @@ _view_relays() {
                     landing_info=$(echo "$metadata" | jq -r '.landing_addr // "未知"')
                     node_name=$(echo "$metadata" | jq -r '.node_name // "未知节点"')
                     relay_type=$(echo "$metadata" | jq -r '.relay_type // "--"')
+                    token_id=$(echo "$metadata" | jq -r '.token_id // ""')
                 else
                     link="$metadata"
                 fi
@@ -2652,7 +2991,10 @@ _view_relays() {
         echo -e "      入口索引: ${CYAN}${in_tag}${NC}"
         echo -e "      中转方式: ${relay_type}"
         echo -e "      落地目标: ${landing_info}"
+        [ -n "$token_id" ] && echo -e "      凭据编号: ${CYAN}${token_id}${NC}"
         [ -n "$link" ] && echo -e "      分享链接: ${CYAN}${link}${NC}"
+        echo "  -------------------------------------------------"
+        ((i++))
         echo "  -------------------------------------------------"
         ((i++))
     done <<< "$rules"
@@ -2665,7 +3007,7 @@ _view_relays() {
 _clear_all_relays() {
     local CONFIG_FILE="$RELAY_CONFIG_FILE"
     local LINKS_FILE="${RELAY_AUX_DIR}/relay_links.json"
-    local txn_dir cleanup_rows relay_tags failed="false" with_nft=false
+    local txn_dir cleanup_rows relay_tags failed="false" with_nft=false token_ids=""
 
     _state_lock_acquire || return 1
     txn_dir=$(_txn_begin) || { _state_lock_release; return 1; }
@@ -2690,6 +3032,7 @@ _clear_all_relays() {
           ]
         | @tsv
     ' "$LINKS_FILE" 2>/dev/null) || failed=true
+    token_ids=$(jq -r '[.[] | .token_id // empty] | unique | join(", ")' "$LINKS_FILE" 2>/dev/null || true)
 
     while IFS=$'\t' read -r tag node_name hop port; do
         [ -z "$tag" ] && continue
@@ -2748,6 +3091,9 @@ _clear_all_relays() {
     _state_lock_release
     [ "$commit_rc" -eq 0 ] || return 1
     _success "全部中转已清空；主节点、Xray 与端口转发配置均已保留"
+    if [ -n "${token_ids:-}" ]; then
+        _warn "以下落地侧专属凭据仍然有效，请在落地机【进阶功能】-> [9] 逐个撤销: ${token_ids}"
+    fi
 }
 
 _delete_relay() {
@@ -2827,10 +3173,12 @@ _delete_relay() {
         return 1
     fi
 
-    local node_name_yaml="" port_hopping=""
+    local node_name_yaml="" port_hopping="" token_id_yaml=""
     if [ -f "$LINKS_FILE" ]; then
         node_name_yaml=$(jq -r --arg t "$in_tag" '.[$t].node_name // empty' "$LINKS_FILE")
+        node_name_yaml=$(jq -r --arg t "$in_tag" '.[$t].node_name // empty' "$LINKS_FILE")
         port_hopping=$(jq -r --arg t "$in_tag" '.[$t].port_hopping // empty' "$LINKS_FILE")
+        token_id_yaml=$(jq -r --arg t "$in_tag" '.[$t].token_id // empty' "$LINKS_FILE")
     fi
 
     _info "正在事务删除中转链路: $in_tag -> $out_tag ..."
@@ -2879,6 +3227,9 @@ _delete_relay() {
     _state_lock_release
     [ "$commit_rc" -eq 0 ] || return 1
     _success "已移除中转链路 [$in_tag]。"
+    if [ -n "${token_id_yaml:-}" ]; then
+        _warn "该链路使用落地侧专属凭据（编号 ${token_id_yaml}）；请到落地机【进阶功能】-> [9] 撤销该凭据以彻底回收权限。"
+    fi
 }
 
 # --- 5. 修改中转路由端口 (功能恢复) ---
@@ -4312,7 +4663,7 @@ _menu() {
         echo -e "${CYAN}"
         echo "  ╔═══════════════════════════════════════╗"
         echo "  ║       singbox-lite 进阶转发管理       ║"
-        echo "  ║                (v23)                  ║"
+        echo "  ║                (v24)                  ║"
         echo "  ╚═══════════════════════════════════════╝"
         echo -e "${NC}"
 
@@ -4349,10 +4700,13 @@ _menu() {
         echo -e "  ${CYAN}【端口转发】${NC}"
         echo -e "    ${GREEN}[8]${NC} 端口转发管理"
         echo ""
+        echo -e "  ${CYAN}【凭据管理】${NC}"
+        echo -e "    ${GREEN}[9]${NC} 落地机：撤销中转专属凭据"
+        echo ""
         echo -e "  ─────────────────────────────────────────"
         echo -e "    ${YELLOW}[0]${NC} 返回主菜单"
         echo ""
-        read -p "  请输入选项 [0-8]: " choice
+        read -p "  请输入选项 [0-9]: " choice
         case $choice in
             1) _landing_config ;;
             2) _relay_config ;;
@@ -4364,8 +4718,9 @@ _menu() {
                if [ "$cn" == "y" ]; then
                    _clear_all_relays
                fi ;;
-            0) break ;;
             8) _port_forward_menu ;;
+            9) _relay_scope_revoke ;;
+            0) break ;;
             *) _error "无效输入"; sleep 1 ;;
         esac
     done
