@@ -2,7 +2,7 @@
 
 一套面向 Linux 服务器的 sing-box + Xray 双核心管理脚本，提供节点创建、服务管理、落地/中转、第三方节点导入、端口转发、Argo 隧道和 Clash/Mihomo 配置输出。
 
-当前文档按以下脚本版本整理：`singbox.sh v125`、`advanced_relay.sh v23`、`xray_manager.sh v3.1.5`。
+当前文档按以下脚本版本整理：`singbox.sh v126`、`advanced_relay.sh v24`、`xray_manager.sh v3.1.5`。
 
 > 脚本需要 root 权限。请仅在拥有管理权或明确授权的服务器和网络中使用。
 
@@ -261,6 +261,8 @@ sing-box 中 HTTPS 代理的出站类型仍为 `http`，通过 `tls.enabled: tru
 - Shadowsocks `aes-256-gcm`
 
 创建、删除和修改中转路由都使用事务快照；配置检查或服务重启失败时会尝试恢复原状态。
+创建与导入后会做一次链路自检：用刚写入的落地 outbound 临时拉起独立核心，经环回 SOCKS 入口探一次固定端点，验证「中转机 → 落地机」真能穿通；不通过则整笔回滚并重启回原配置。自检不覆盖「客户端 → 中转机」一跳，入口侧仍需客户端实测。`SINGBOXLITE_RELAY_PROBE=0` 可跳过自检（不建议），`RELAY_PROBE_URL` 可替换探测端点。
+
 
 ### 撤销中转专属凭据
 
@@ -646,11 +648,18 @@ Xray 与 sing-box 使用独立的服务和 JSON 配置，但共享 `/usr/local/e
 - 伪装域名绑定校验 `_camouflage_local_ips` 并入本机地址全集，域名解析到附加 IP 或第二个 IPv6 不再被判「未指向本机」。
 - 新增 `tests/test_multi_ip.sh`（假 `ip` 命令，不依赖网卡与外网）并接入 CI；`SCRIPT_VERSION` 递增到 123。
 
-### v125：中转 Token 凭据作用域化
+### v125：中转链路端到端自检
+
+- 生成中转入口后立即自检「中转机 → 落地机」一跳：从 `relay.json` 取出刚写入的落地 outbound，生成只含该 outbound 的临时配置（环回 SOCKS 入口 + `route.final` 指向它，不留 `direct` 兜底），临时拉起独立核心并经 SOCKS 探一次固定端点。
+- 自检不通过则整笔回滚 `relay.json`、`relay_links.json`、`clash.yaml`、入口证书与端口跳跃规则，并再重启一次让进程回到原配置。此前只校验配置与重启结果，落地端口未放行、SNI/公钥不匹配、落地协议不支持 UDP 等失败都要用户事后排查。
+- 自检只覆盖「中转机 → 落地机」；入口侧可用性仍需客户端实测。`SINGBOXLITE_RELAY_PROBE=0` 可跳过自检，`RELAY_PROBE_URL` 可替换探测端点。
+- 新增 `tests/test_relay_chain.sh`（替身核心与 curl，不依赖外网与真实端口）并接入 CI；`advanced_relay.sh` 递增到 v23，`SCRIPT_VERSION` 递增到 125。
+
+### v126：中转 Token 凭据作用域化
 
 - 落地 Token 不再复制节点自身凭据：生成前给目标节点追加 `relay-<编号>` 专属用户，Token 只携带该用户凭据；旧版 `ENC`、Base64 与裸 outbound Token 仍可导入。
 - Token 外层改为 `token_version: 2` 信封（`token_id` / `scope` / `landing` + `outbound`），中转机导入时显示凭据编号并写入 `relay_links.json`；删除与清空链路时提示待回收编号。
 - 新增落地机 `[9] 撤销中转专属凭据`：列出编号与在册状态，事务内摘除对应用户、清理台账并重启服务；节点只剩一个用户时拒绝撤销，节点已删除时只清台账。
 - 事务恢复新增 `landing` 类型，快照覆盖 `config.json` 与 `relay_tokens.json`；`_atomic_modify_json` 支持透传 jq 参数。
 - 新增 `tests/test_relay_scope.sh`（61 项断言，覆盖凭据形状、绑定、回滚、撤销、信封兼容与流程结构）并接入 CI。
-- `advanced_relay.sh` 菜单版本 v23，`singbox.sh` v125。
+- `advanced_relay.sh` 菜单版本 v24，`singbox.sh` v126。

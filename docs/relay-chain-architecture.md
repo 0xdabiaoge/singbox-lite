@@ -1,0 +1,151 @@
+# 中转链路实现说明与改进路线
+
+> 范围：`advanced_relay.sh`（主菜单 `[18]` 进阶转发），对应脚本版本 v23（P0-1 落地后）。
+> 行号基准：`origin/main` @ `82c9413`；行号会随改动漂移，检索时以**函数名 + `# ---` 锚点**为准。
+> 本文是实现与设计记录，用于改造评审；面向用户的操作说明见 README 的「落地与中转」「端口转发」。
+
+## 1. 一句话结论
+
+链路被实现为「本机入口 `inbound` + 一条 `route` 规则 + 指向落地的 `outbound`」，两跳之间**不做代理嵌套**；落地机不需要任何改动，跨机只搬运一份加密的 `outbound` 描述（Token）。可靠性由事务快照 + 组合校验 + 单次重启兜住；缺口是**生成即验证**的端到端自检、**可吊销的凭据作用域**，以及**多跳的可表达性**。
+
+## 2. 现状：两条实现线
+
+| 实现线 | 菜单 | 传输方式 | 适用对象 |
+| --- | --- | --- | --- |
+| 协议级两跳链路 | `[18]` → `[1]` / `[2]` / `[3]` | 入口协议 → 落地协议，各跳独立加密 | 代理流量（TCP，部分支持 UDP） |
+| 内核级端口转发 | `[18]` → `[8]` | nftables DNAT，或 sing-box `direct` + `override_*` | 任意 TCP/UDP 服务（不限代理） |
+
+### 2.1 协议级两跳：数据流
+
+```
+客户端 ──(入口协议: VLESS-Reality / Hysteria2 / TUIC / AnyTLS / Shadowsocks)──▶ 中转机 inbound
+                                                                                 │
+                                           route 规则 {inbound: <in-P>, outbound: relay-out-P}
+                                                                                 ▼
+                                                                        中转机 outbound（落地凭据）
+                                                                                 │
+客户端 ◀──────── 落地机原有的 inbound（未被脚本修改）◀───────────────────────────┘
+```
+
+- 入口与落地各有一层自己的加密与握手，链路上**没有第二层嵌套代理**；
+- 路由是单跳映射，故障域只有两个：入口可达性、中转→落地可达性。
+
+### 2.2 落地机侧：Token 打包（`_landing_config`，约 1728 行起）
+
+1. 枚举 `config.json` 的 `.inbounds[]`（排除 `direct` 标签、隐藏 SS2022）——`inbounds` 即"可导出为落地"的候选集；
+2. 推断客户端应连接的地址：优先按监听端口回查 `clash.yaml` 里的 `.server`，否则用自动探测的公网 IP；inbound 监听 `127.0.0.1` 时强制回环（适配层场景）；
+3. 按 `type` 分派，把 inbound 的参数**反向**拼成 outbound：VLESS 的 uuid/flow、Reality 的公钥与 shortId（取自 `metadata.json`）、SNI（缺失时兜底）、WS 的 `path`/`Host`、Hysteria2 的 Salamander 混淆；
+4. 加密成 `ENC2:<密文>`，口令为独立生成的 32 字节十六进制，AES-256-CBC + PBKDF2，口令经 `fd:3` 传入而不进 argv；旧版 `ENC:` 与裸 Base64 只保留导入兼容。
+
+产物是**一段 outbound JSON + 一份口令**，不含任何路由或服务侧信息——落地机侧没有任何状态写入。
+
+### 2.3 中转机侧：入口生成与路由（`_finalize_relay_setup`，约 2014 行起）
+
+`[2]`（导入 Token，`_relay_config`）与 `[3]`（导入第三方节点，`_import_link_config`）都收敛到这一个函数：
+
+1. 校验落地地址/端口与 outbound 结构（`type`/`server`/`server_port` 完整性），HTTP 落地额外区分 https 并提示不支持 UDP；
+2. 选择入口协议（5 种）；UDP 协议连带决定监听网络类型，并做两项互斥检查：
+   - 入口端口不得落在已有 Hysteria2 端口跳跃范围内；
+   - 该入站 tag 不得已被 WARP 出口绑定（否则两条规则并存、只有先匹配的生效）；
+3. 生成入口材料：VLESS-Reality 用 `generate reality-keypair`；Hysteria2/TUIC/AnyTLS 生成**自签 EC 证书**（入口 SNI 默认值）；
+4. 拼三份表示：sing-box `inbound`、分享链接、Clash/Mihomo `proxy`；tag 固定为 `<协议>-in-<监听端口>` 与 `relay-out-<监听端口>`；
+5. 事务提交：`relay.json` 追加 inbound/outbound/rule，`relay_links.json` 记录分享链接与落地信息，`clash.yaml` 追加节点并挂进分组；随后组合校验 + 单次重启；Hysteria2 端口跳跃在重启后追加 nft 重定向规则。
+
+### 2.4 运行时：双配置装载
+
+服务以 `sing-box run -c config.json -c relay.json` 启动（见 `singbox.sh` 的服务文件与启动路径），两份配置在**同一路由平面**合并，因此一条 `route` 规则即可完成两跳。所有写入都必须通过 `sing-box check -c config.json -c relay.json` 的组合校验（`_check_combined_config`），不能只验主配置。
+
+`relay_links.json` 是附注状态：以入站 tag 为键，存分享链接、落地地址、监听端口、跳跃范围，供「查看/删除/改端口」显示。它不参与路由，但删除和改端口依赖它定位，属于需要与配置同步维护的第二份真相。
+
+### 2.5 内核级端口转发（`[18]` → `[8]`）
+
+- 引擎探测不是按虚拟化名称猜：实际尝试写一条 nft 测试规则，成功才走内核转发，否则降级为 sing-box `direct` 入站 + `direct` 出站 + `override_address`/`override_port` 规则；
+- nft 规则集按 `listen_port` 生成带注释的三类规则（prerouting DNAT、forward 双向 accept、postrouting masquerade），并集中落到 `/etc/nftables.d/singboxlite.nft`；刻意**不在 output 链**按目标端口做 DNAT，避免改写本机访问远端同端口连接；
+- 目标是域名时先解析并按地址族生成规则，并可用 cron 做 DDNS 刷新；容器环境额外提示宿主机端口发布。
+
+### 2.6 事务与回滚（`# --- 中转持久事务 ---` 块）
+
+- 快照清单：`relay.json`、`relay_links.json`、`clash.yaml`、每个已存在 tag 的 `*.pem`/`*.key`，跳跃端口时还有 nft 规则集；
+- 新建流程中尚未落地的证书以"原本不存在"记录，回滚时摘除而不是覆盖；
+- 流程：`_state_lock_acquire` → `_txn_begin` → `_txn_snapshot_*` → `_txn_activate` → 写入/校验/重启 → `_txn_finish`；任一步失败走 `_txn_rollback`；
+- EXIT/INT/TERM 由 `_relay_exit` 收尾：先清理探测进程，再按 `RELAY_TX_ACTIVE` 回滚未完成事务；恢复失败会置 `RELAY_TX_BLOCKED`，停止后续写入；
+- 其他模块存在待恢复事务时（`_relay_assert_no_foreign_pending`），中转写入直接拒绝。
+
+## 3. 为何目前这样是成立的
+
+1. **落地机零改动**：Token 只是"客户端配置 + 凭据"的打包，落地侧的增删改逻辑无需为中转开口子，一台机器可以只当落地、只当中转或兼任。
+2. **口令与密文分离**：`-pass fd:3` 避免口令出现在 `ps`/命令历史，是相对旧版 `pass:` 的实质修复。
+3. **写入失败可恢复**：三份存储同事务，且"新建资产"与"原有资产"在快照里有区别，回滚不会留下孤儿节点证书。
+4. **可枚举、可批量清理**：tag 后缀带监听端口，查看/删除/改端口都靠这一条约定，不依赖另设索引。
+
+## 4. 改进项
+
+### P0-1 生成后缺乏端到端自检（已完成）
+
+- 现状：创建链路只做到"配置能通过 `sing-box check` + 服务重启成功"，不验证"中转机能否真的穿过落地"。WARP 出口已有同类先例（`_warp_selfcheck`：临时配置 + 环回 socks 入口 + 探测端点 + 失败回滚），中转链路没有。
+- 影响：落地端口未放行、SNI/公钥不匹配、落地协议不支持 UDP、跳跃范围被防火墙拦截等最常见的失败，都要用户事后自己排查；而事务机制本可以在生成现场整笔回滚。
+- 方案：新增 `_relay_selfcheck`（`# --- 中转链路自检 ---` 块）——从 `relay.json` 按 tag 取出刚写入的落地 outbound，生成一份**只含该 outbound、无 direct 兜底**的临时配置（环回 socks 入口 + `route.final` 指向该 tag），短暂拉起独立核心，经 socks 探一次固定端点；失败则回滚并重启回原状态。提供 `SINGBOXLITE_RELAY_PROBE=0` 关闭开关。判定条件是探测请求返回任意合法 HTTP 状态码（`000` 视为失败），不依赖响应正文；默认 2 次尝试、每次 6 秒超时。
+- 验收：成功路径返回 0 且不残留子进程/临时目录；失败路径返回非 0、事务回滚、服务重启回原配置；`relay.json` 中不存在该 outbound 时立即失败且不启动核心。
+
+### P0-2 Token 是落地全权凭据且不可吊销
+
+- 现状：Token 内容就是落地 inbound 的凭据（uuid/password/Reality 私钥派生参数），等于把"直连落地"的能力复制给了中转方；Token 泄露只能靠改落地凭据收回，会连带作废所有直连客户端。
+- 方案：落地侧为每次中转**追加一个专属用户**（inbound `users[]` 是数组）或专属 Reality shortId，Token 携带 `token_id`，落地侧在 `metadata.json` 记录并在删除链路时撤销；吊销粒度变为单条链路。
+- 验收：导入 Token 后落地侧 inbound 多出一个可识别用户；删除中转只撤销该用户，直连客户端不受影响。
+- 依赖：需要改落地侧 inbound 结构，必须先确认与「节点修改/批量换 SNI」等既有流程的兼容性。
+
+### P1-1 多跳在 UI 上无法表达
+
+- 现状：`_landing_config` 只枚举 `config.json` 的 inbounds，而中转入口写在 `relay.json`，因此 A（入口）→ B（中转）→ C（落地）无法从菜单生成 B 段的 Token。
+- 方案（最小）：把落地节点选择参数化为"来源 `main|relay`"，两份 inbounds 都列出并标注来源；根治方案见第 5 节的声明式拓扑。
+
+### P1-2 链路生成路径零测试覆盖（自检路径已覆盖）
+
+- 现状：`tests/` 覆盖了事务、端口转发、删除、改端口、WARP、Caddy、核心更新，但 `_landing_config` / `_finalize_relay_setup` / `_relay_config` 与新增自检均无自动化覆盖——这是全仓最复杂的生成路径。
+- 方案：以替身 `sing-box`/`curl` 驱动自检，断言探针配置结构（入口仅环回 socks、outbound 唯一且为该落地 tag、`route.final` 指向它、无 `direct` 兜底）、成功/失败/关闭开关三条路径，以及 `_finalize_relay_setup` 中"自检先于提交"的结构约束。已落地为 `tests/test_relay_chain.sh` 并接入 CI；`_landing_config` / `_relay_config` 的交互流程仍未覆盖。
+
+### P2-1 协议模型未模板化
+
+- 现状：5 种入口 × 3 份表示（inbound/分享链接/Clash proxy）+ 6 种落地类型，全部写在 `_finalize_relay_setup` 与 `_landing_config` 的 `case` 里；SNI 兜底与"按端口回查 clash.yaml"的片段重复多次，新增协议要改四处（含 `_validate_imported_outbound` 的模式表）。
+- 方案：每种协议一个 `_relay_render_*`，或"字段映射表 + 渲染器"，使新增协议只改一处并可单测。
+
+### P2-2 中转入口与落地侧 TLS 材料策略不一致
+
+- 现状：入口侧（Hysteria2/TUIC/AnyTLS）一律自签证书，客户端只能 `skip-cert-verify`/`insecure`/pin；落地侧的真证书同样被写成 `insecure: true`。而 HTTPS 代理导入已有"探测证书 → 严格校验 → 仅当用户明确同意才跳过"的完整实现（`_https_proxy_fetch_cert` / `_review_https_proxy_tls` / `_cert_sha256_hex`）。
+- 方案：把同一策略扩展到这两种场景；同机兼作伪装站时优先复用 ACME 证书，并按证书来源推导 `insecure`/`pinSHA256`。
+
+### P2-3 UDP 兼容矩阵
+
+- 现状：只在落地为 HTTP/HTTPS 代理时提示不支持 UDP；未按"入口传输(UDP) × 落地是否支持 UDP"的组合校验，且 Hysteria2 → Hysteria2 属于 QUIC 套 QUIC。
+- 方案：创建前按矩阵给出警告或拒绝，并对双层 QUIC 给出吞吐提示。
+
+### P3-1 Token 格式与错误定位
+
+- 现状：解密失败只报"口令可能不正确"，粘错、截断与口令错误无法区分；`openssl enc -pbkdf2` 的迭代数取默认值。
+- 方案：密文外带格式版本与明文摘要，失败时分因提示；显式指定迭代数；为 `ENC`/Base64 兼容设移除时间点。
+
+## 5. 落地顺序与分批
+
+| 批次 | 内容 | 涉及 | 验证 | 状态 |
+| --- | --- | --- | --- | --- |
+| 1 | P0-1 自检 + 失败回滚 | `advanced_relay.sh` 新增 `# --- 中转链路自检 ---` 块，`_finalize_relay_setup` 调用点 | `bash -n`、新增 `tests/test_relay_chain.sh`、现有测试全部通过 | 已完成（v23 / v125） |
+| 2 | P1-2 生成路径测试 | `tests/test_relay_chain.sh`、CI 列表 | 本地 + CI | 已完成（自检路径） |
+| 3 | P0-2 凭据作用域化 | 落地侧 inbound 多用户、Token 增加 `token_id`、删除链路撤销 | 需先确认落地侧结构，再单独评审 | 待评审 |
+| 4 | P1-1 多跳枚举 | `_landing_config` 参数化配置来源 | 双来源枚举 + 生成 Token 的 dry-run | 待排期 |
+| 5 | P2/P3 技术债 | 渲染器、TLS 策略、UDP 矩阵、Token 格式 | 各自独立测试 | 待排期 |
+
+## 6. 已评估但不采用的替代架构
+
+| 方案 | 收益 | 代价 / 不适用 |
+| --- | --- | --- |
+| 声明式拓扑（`chain.json` 描述节点与边，渲染每跳配置） | N 跳、幂等、可 diff、可单测 | 需重写"增量写 jq"的菜单流程；宜在 P0/P1 稳定后再做 |
+| 反向隧道（落地主动拨出，中转回灌入口流量） | 落地无公网 / CGNAT 场景的唯一解 | 核心没有该原语，需引入第三方组件，与仓库"不引入第三方二进制"的约定冲突 |
+| 纯 nftables DNAT 代替代理协议 | 开销最低，对任意服务成立 | 无混淆与抗封锁，NAT 后与跨段受限；已作为受限环境的降级路径存在 |
+| outbound `detour` 嵌套 | 复用核心原语 | 等价于代理套代理：多一层嵌套加密、MTU/QUIC 抖动、排障更难；`route` 单跳映射已达成同样效果 |
+
+## 7. 边界
+
+- 本文结论来自对 `advanced_relay.sh`、`singbox.sh` 启动与校验路径、`tests/` 的静态阅读，**未在 Linux 实机运行**（开发机为 Windows + Git Bash）；因此所有"失败/回滚"描述是代码路径判断，不是实测结果。
+- 自检只覆盖"中转机 → 落地机"一跳：入口侧（客户端 → 中转机）的可用性需要真实客户端与公网路径，无法在本机环回自测；这一层继续由分享链接的客户端验收。
+- 自检使用的探测端点是公开可用的 trace 端点，落地出口若被封禁该域名会出现"链路可用但自检失败"的误判；`RELAY_PROBE_URL` 可替换端点，`SINGBOXLITE_RELAY_PROBE=0` 可关闭自检（此时行为回退到本批次之前）。
+- `tests/test_runtime_transactions.sh` 与 `tests/test_caddy_deploy_transaction.sh` 当前不在 CI 列表中，其覆盖的写入路径在 CI 上不构成门禁。

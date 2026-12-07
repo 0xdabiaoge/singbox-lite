@@ -851,6 +851,7 @@ _relay_exit() {
     trap - EXIT
     trap '' INT TERM
     _relay_probe_cleanup || rc=1
+    _relay_chain_probe_cleanup || rc=1
     if [ -n "${RELAY_TX_ACTIVE:-}" ] && [ "${RELAY_TX_BLOCKED:-0}" = 0 ]; then
         [ "$rc" -ne 0 ] || rc=1
         if [ -f "$RELAY_TX_ACTIVE/complete" ]; then
@@ -932,6 +933,106 @@ _restart_checked() {
     fi
 }
 
+# --- 中转链路自检 ---
+# 自检只回答一个问题：这台中转机拿着刚写入的落地 outbound，能不能真的穿过落地。
+# 入口侧（客户端 → 本机）需要真实公网路径，本机环回无法代替，因此不在自检范围内。
+RELAY_PROBE_DIR=""
+RELAY_PROBE_PID=""
+RELAY_PROBE_URL="${RELAY_PROBE_URL:-https://www.cloudflare.com/cdn-cgi/trace}"
+
+_relay_chain_probe_cleanup() {
+    local pid="${RELAY_PROBE_PID:-}" dir="${RELAY_PROBE_DIR:-}"
+    if [[ "$pid" =~ ^[0-9]+$ ]]; then
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    fi
+    RELAY_PROBE_PID=""
+    if [ -n "$dir" ]; then
+        rm -rf -- "$dir" || return 1
+    fi
+    RELAY_PROBE_DIR=""
+}
+
+_relay_selfcheck() { # 落地 outbound tag
+    local out_tag="$1" dir conf errtxt port pid i http_code rc=1 outbound_json
+    local tries="${RELAY_PROBE_TRIES:-2}" max_t="${RELAY_PROBE_MAX_TIME:-6}"
+
+    if [ "${SINGBOXLITE_RELAY_PROBE:-1}" = "0" ]; then
+        _warn "已按 SINGBOXLITE_RELAY_PROBE=0 跳过中转链路自检"
+        return 0
+    fi
+    if [ -z "$out_tag" ] || [ ! -s "$RELAY_CONFIG_FILE" ]; then
+        _error "自检失败：缺少落地 outbound 或 relay.json 不可读"
+        return 1
+    fi
+    if [ ! -x "$SINGBOX_BIN" ]; then
+        _error "自检失败：找不到可执行的 sing-box"
+        return 1
+    fi
+
+    outbound_json=$(jq -c --arg t "$out_tag" '[.outbounds[]? | select(.tag == $t)][0] // empty' "$RELAY_CONFIG_FILE" 2>/dev/null)
+    if [ -z "$outbound_json" ]; then
+        _error "自检失败：relay.json 中找不到落地 outbound $out_tag"
+        return 1
+    fi
+
+    port=$(_warp_pick_free_port) || { _error "自检失败：无法取得空闲探测端口"; return 1; }
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/singboxlite-relay-probe.XXXXXX") || return 1
+    RELAY_PROBE_DIR="$dir"
+    conf="${dir}/probe.json"
+    errtxt="${dir}/probe.err"
+
+    if ! jq -n --argjson ob "$outbound_json" --argjson port "$port" '{
+            log: {level: "warn"},
+            inbounds: [{type: "socks", tag: "relay-probe-in", listen: "127.0.0.1", listen_port: $port}],
+            outbounds: [$ob],
+            route: {rules: [], final: $ob.tag}
+        }' > "$conf"; then
+        _error "自检失败：无法生成探测配置"
+        _relay_chain_probe_cleanup
+        return 1
+    fi
+    # 探针配置只带落地 outbound、不留 direct 兜底，否则路由写错也会"自检通过"。
+    if ! "$SINGBOX_BIN" check -c "$conf" >/dev/null 2>"$errtxt"; then
+        _error "自检配置校验失败: $(head -n 2 "$errtxt" 2>/dev/null | tr '\n' ' ')"
+        _relay_chain_probe_cleanup
+        return 1
+    fi
+
+    if [ "${STATE_LOCK_OWNED:-false}" = true ] && [[ "${STATE_LOCK_FD:-}" =~ ^[0-9]+$ ]]; then
+        "$SINGBOX_BIN" run -c "$conf" >>"$errtxt" 2>&1 8>&- 9>&- 219>&- {STATE_LOCK_FD}>&- &
+    else
+        "$SINGBOX_BIN" run -c "$conf" >>"$errtxt" 2>&1 8>&- 9>&- 219>&- &
+    fi
+    pid=$!
+    RELAY_PROBE_PID="$pid"
+
+    for i in $(seq 1 "$tries"); do
+        sleep 1
+        http_code=$(curl -s --max-time "$max_t" --socks5-hostname "127.0.0.1:${port}" \
+            -o /dev/null -w '%{http_code}' "$RELAY_PROBE_URL" 2>/dev/null)
+        if [[ "$http_code" =~ ^[1-9][0-9][0-9]$ ]]; then
+            rc=0
+            break
+        fi
+        kill -0 "$pid" 2>/dev/null || break
+    done
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    RELAY_PROBE_PID=""
+
+    if [ "$rc" -eq 0 ]; then
+        _success "中转链路自检通过：经落地 outbound 完成一次 HTTP 请求（${http_code}）"
+    else
+        _error "中转链路自检失败：无法经落地 outbound 访问探测端点"
+        if [ -s "$errtxt" ]; then
+            _warn "sing-box 输出: $(grep -iE 'error|fatal' "$errtxt" 2>/dev/null | head -n 2 | tr '\n' ' ')"
+        fi
+    fi
+    _relay_chain_probe_cleanup || rc=1
+    return "$rc"
+}
+# --- 中转链路自检结束 ---
 # 服务管理
 _manage_service() {
     local action="$1"
@@ -2321,7 +2422,7 @@ _cleanup_pending_relay_assets() {
 }
 
 # --- 通用：完成中转配置 (Inbound + Outbound写入) ---
-# 参数: $1=dest_type, $2=dest_addr, $3=dest_port, $4=outbound_json
+# 参数: $1=dest_type, $2=dest_addr, $3=dest_port, $4=outbound_json, $5=凭据编号, $6=作用域, $7=落地节点 tag
 _finalize_relay_setup() {
     local dest_type="$1"
     local dest_addr="$2"
@@ -2710,6 +2811,15 @@ _finalize_relay_setup() {
         if _txn_rollback "$txn_dir"; then
             _error "中转端口跳跃提交失败，已恢复原配置"
         fi
+        _state_lock_release
+        return 1
+    fi
+    # 自检只回滚文件不够：进程仍持有未通过的配置，必须再重启回原状态。
+    if ! _relay_selfcheck "$outbound_tag"; then
+        if _txn_rollback "$txn_dir"; then
+            _error "中转链路自检未通过，已恢复原配置"
+        fi
+        _manage_service restart >/dev/null 2>&1 || _warn "回滚后重启失败，请手动重启 sing-box"
         _state_lock_release
         return 1
     fi
@@ -4553,7 +4663,7 @@ _menu() {
         echo -e "${CYAN}"
         echo "  ╔═══════════════════════════════════════╗"
         echo "  ║       singbox-lite 进阶转发管理       ║"
-        echo "  ║                (v23)                  ║"
+        echo "  ║                (v24)                  ║"
         echo "  ╚═══════════════════════════════════════╝"
         echo -e "${NC}"
 
