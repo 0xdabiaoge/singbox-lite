@@ -128,7 +128,7 @@
 
 | 批次 | 内容 | 涉及 | 验证 | 状态 |
 | --- | --- | --- | --- | --- |
-| 1 | P0-1 自检 + 失败回滚 | `advanced_relay.sh` 新增 `# --- 中转链路自检 ---` 块，`_finalize_relay_setup` 调用点 | `bash -n`、新增 `tests/test_relay_chain.sh`、现有测试全绿 | 已完成（v23 / v124） |
+| 1 | P0-1 自检 + 失败回滚 | `advanced_relay.sh` 新增 `# --- 中转链路自检 ---` 块，`_finalize_relay_setup` 调用点 | `bash -n`、新增 `tests/test_relay_chain.sh`、现有测试全部通过 | 已完成（v23 / v125） |
 | 2 | P1-2 生成路径测试 | `tests/test_relay_chain.sh`、CI 列表 | 本地 + CI | 已完成（自检路径） |
 | 3 | P0-2 凭据作用域化 | 落地侧 inbound 多用户、Token 增加 `token_id`、删除链路撤销 | 需先确认落地侧结构，再单独评审 | 待评审 |
 | 4 | P1-1 多跳枚举 | `_landing_config` 参数化配置来源 | 双来源枚举 + 生成 Token 的 dry-run | 待排期 |
