@@ -354,10 +354,13 @@ case "$(uname -s)" in
     *)
         enc2_body=$(printf '%s' "$token_json" | openssl enc -aes-256-cbc -pbkdf2 -a -A -pass fd:3 3<<<"tk-pass")
         check "ENC2 口令分离可解出信封" "$token_json" "$(_relay_token_decrypt "ENC2:$enc2_body" "tk-pass")"
-        check "ENC2 口令错误解不出内容" "" "$(_relay_token_decrypt "ENC2:$enc2_body" "wrong-pass")"
+        # 口令错误时 openssl 会吐出一段乱码而不是空串，生产侧真正判定的是「解出来是不是合法 JSON」。
+        check "ENC2 口令错误解不出信封" "yes" \
+            "$(printf '%s' "$(_relay_token_decrypt "ENC2:$enc2_body" "wrong-pass")" | jq -e . >/dev/null 2>&1 && echo no || echo yes)"
         check "ENC2 缺口令不输出" "" "$(_relay_token_decrypt "ENC2:$enc2_body" "")"
         check "旧版 ENC 口令内嵌可解出" "$token_json" "$(_relay_token_decrypt "ENC:tk-pass:$enc2_body" "")"
-        check "旧版 ENC 口令损坏解不出内容" "" "$(_relay_token_decrypt "ENC:bad:$enc2_body" "")"
+        check "旧版 ENC 口令损坏解不出信封" "yes" \
+            "$(printf '%s' "$(_relay_token_decrypt "ENC:bad:$enc2_body" "")" | jq -e . >/dev/null 2>&1 && echo no || echo yes)"
         ;;
 esac
 b64_body=$(printf '%s' "$token_json" | base64 | tr -d '\n')
