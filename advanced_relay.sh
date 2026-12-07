@@ -2405,21 +2405,6 @@ _landing_inbound_source() { # inbound tag -> main|relay
     fi
 }
 
-# relay.json 的 VLESS+Reality 入口只存私钥，公钥与 shortId 只出现在分享链接里，
-# 回查链接是不引入新核心调用的唯一来源。
-_landing_reality_link_params() { # inbound tag -> 公钥<TAB>shortId
-    local tag="${1:-}" link params
-    [ -n "$tag" ] || return 1
-    link=$(jq -r --arg t "$tag" '.[$t].link // ""' "${RELAY_AUX_DIR}/relay_links.json" 2>/dev/null)
-    [ -n "$link" ] && [ "$link" != "null" ] || return 1
-    params="${link#*\?}"
-    params="${params%%#*}"
-    printf '%s' "$params" | tr '&' '\n' | awk '
-        /^pbk=/ { pbk = substr($0, 5) }
-        /^sid=/ { sid = substr($0, 5) }
-        END { if (pbk == "") exit 1; printf "%s\t%s\n", pbk, sid }'
-}
-
 _landing_config() {
     echo -e "\n  ${CYAN}【落地机：生成全协议 Token】${NC}"
     _info "正在加载本地落地节点..."
@@ -2433,7 +2418,6 @@ _landing_config() {
     # 获取本机IP，作为备选
     local server_ip=$(_get_public_ip)
     # 使用主脚本中定义的全局 YQ_BINARY 和路径常量
-    local MAIN_CLASH_YAML="/usr/local/etc/sing-box/clash.yaml"
     local METADATA_FILE="/usr/local/etc/sing-box/metadata.json"
 
     # 落地节点来源：主配置的直连节点 + 本机兼任中转时的 relay.json 入口。
@@ -2518,14 +2502,11 @@ _landing_config() {
     
     # 自动检测地址
     local token_addr="$server_ip"
-    local use_auto_detect=false
-    if [ -f "$MAIN_CLASH_YAML" ] && [ -f "$YQ_BINARY" ]; then
-        local detected_addr=$(${YQ_BINARY} eval '.proxies[] | select(.port == '${port}') | .server' "$MAIN_CLASH_YAML" 2>/dev/null | head -n 1)
-        if [ -n "$detected_addr" ] && [ "$detected_addr" != "null" ]; then
-            token_addr="$detected_addr"
-            use_auto_detect=true
-            _info "自动检测到连接地址: ${CYAN}${token_addr}${NC}"
-        fi
+    local detected_addr
+    detected_addr=$(_relay_clash_lookup "$port" '.server')
+    if [ -n "$detected_addr" ]; then
+        token_addr="$detected_addr"
+        _info "自动检测到连接地址: ${CYAN}${token_addr}${NC}"
     fi
     
     # 检测落地机监听地址 (适配层强制 127.0.0.1)
@@ -2570,163 +2551,10 @@ _landing_config() {
         _warn "该协议不支持追加专属用户，本次 Token 仍复用节点自身凭据；撤销只能靠修改节点密码。"
     fi
 
-    # --- 核心改造：全协议出站(Outbound)构造器 ---
+    # --- 全协议出站(Outbound) 构造：协议差异全部收敛在 _relay_render_landing_* ---
     _info "正在构造全协议中转 Token..."
-    
     local outbound_json=""
-    case "$type" in
-        "vless")
-            # [资源优化] 合并vless基础字段2次jq为1次
-            local uuid flow
-            IFS=$'\t' read -r uuid flow <<< "$(echo "$selected_node" | jq -r '[.users[0].uuid, (.users[0].flow // "")] | @tsv')"
-            outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --arg u "$uuid" --arg f "$flow" \
-                '{"type":"vless","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"uuid":$u,"flow":$f}')
-            
-            # [资源优化] 合并TLS字段提取3次jq为1次
-            local _tls_fields
-            _tls_fields=$(echo "$selected_node" | jq -r '[(.tls.enabled // false | tostring), (.tls.server_name // ""), (.tls.reality.enabled // false | tostring)] | @tsv')
-            local tls_enabled sni reality_enabled
-            IFS=$'\t' read -r tls_enabled sni reality_enabled <<< "$_tls_fields"
-            
-            if [ "$tls_enabled" == "true" ]; then
-                # 尝试从 clash.yaml 获取 SNI (如果 inbound 里没存)
-                if [ -z "$sni" ] && [ -f "$MAIN_CLASH_YAML" ]; then
-                    sni=$(${YQ_BINARY} eval ".proxies[] | select(.port == $port) | .servername // .sni" "$MAIN_CLASH_YAML" 2>/dev/null | head -n 1)
-                fi
-                [ -z "$sni" ] || [ "$sni" == "null" ] && sni="www.amd.com" # 极简保底
-
-                local utls_json='{"enabled":true,"fingerprint":"chrome"}'
-                
-                if [ "$reality_enabled" == "true" ]; then
-                    # Reality 需要从 metadata 读取 publicKey
-                    local pbk="" sid=""
-                    if [ "$node_source" == "relay" ]; then
-                        # 中转入口只存私钥，公钥与 shortId 只能从分享链接回查。
-                        IFS=$'\t' read -r pbk sid < <(_landing_reality_link_params "$tag")
-                    elif [ -f "$MAIN_METADATA_FILE" ]; then
-                        # [资源优化] 合并2次meta jq为1次
-                        IFS=$'\t' read -r pbk sid <<< "$(jq -r --arg t "$tag" '.[$t] | [(.publicKey // ""), (.shortId // "")] | @tsv' "$MAIN_METADATA_FILE")"
-                    fi
-                    [ -z "$pbk" ] && _warn "Reality 节点未找到公钥，Token 可能无法连接。"
-                    outbound_json=$(echo "$outbound_json" | jq --arg sni "$sni" --arg pbk "$pbk" --arg sid "$sid" --argjson utls "$utls_json" \
-                        '.tls = {enabled:true, server_name:$sni, utls:$utls, reality:{enabled:true, public_key:$pbk, short_id:$sid}}')
-                else
-                    outbound_json=$(echo "$outbound_json" | jq --arg sni "$sni" --argjson utls "$utls_json" \
-                        '.tls = {enabled:true, server_name:$sni, utls:$utls, insecure:true}')
-                fi
-            fi
-            
-            # 处理 Transport (WS) - 合并多次jq为1次
-            local _ws_fields
-            _ws_fields=$(echo "$selected_node" | jq -r '[(.transport.type // ""), (.transport.path // "/"), (.transport.headers.Host // "")] | @tsv')
-            local trans_type path host
-            IFS=$'\t' read -r trans_type path host <<< "$_ws_fields"
-            if [ "$trans_type" == "ws" ]; then
-                # 尝试从 clash.yaml 获取 Host
-                if [ -z "$host" ] && [ -f "$MAIN_CLASH_YAML" ]; then
-                    host=$(${YQ_BINARY} eval ".proxies[] | select(.port == $port) | .\"ws-opts\".headers.Host" "$MAIN_CLASH_YAML" 2>/dev/null | head -n 1)
-                fi
-                [ -z "$host" ] || [ "$host" == "null" ] && host="$sni" # 兜底使用 SNI
-                
-                outbound_json=$(echo "$outbound_json" | jq --arg path "$path" --arg host "$host" \
-                    '.transport = {type:"ws", path:$path, headers:{Host:$host}}')
-            fi
-            ;;
-            
-        "shadowsocks")
-            # [修复] 放弃对密码字段使用 @tsv
-            local method=$(echo "$selected_node" | jq -r '.method')
-            local password=$(echo "$selected_node" | jq -r '.password')
-            outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --arg m "$method" --arg pw "$password" \
-                '{"type":"shadowsocks","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"method":$m,"password":$pw}')
-            ;;
-            
-        "trojan")
-            local password=$(echo "$selected_node" | jq -r '.users[0].password')
-            outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --arg pw "$password" \
-                '{"type":"trojan","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"password":$pw}')
-            
-            # [资源优化] 合并TLS字段提取2次jq为1次
-            local _trojan_tls_fields
-            _trojan_tls_fields=$(echo "$selected_node" | jq -r '[(.tls.enabled // false | tostring), (.tls.server_name // "")] | @tsv')
-            local tls_enabled sni
-            IFS=$'\t' read -r tls_enabled sni <<< "$_trojan_tls_fields"
-            
-            if [ "$tls_enabled" == "true" ]; then
-                if [ -z "$sni" ] && [ -f "$MAIN_CLASH_YAML" ]; then
-                    sni=$(${YQ_BINARY} eval ".proxies[] | select(.port == $port) | .sni // .servername" "$MAIN_CLASH_YAML" 2>/dev/null | head -n 1)
-                fi
-                [ -z "$sni" ] || [ "$sni" == "null" ] && sni="www.amd.com"
-                outbound_json=$(echo "$outbound_json" | jq --arg sni "$sni" '.tls = {enabled:true, server_name:$sni, insecure:true}')
-            fi
-            
-            # [资源优化] 合并transport字段提取3次jq为1次
-            local _trojan_ws_fields
-            _trojan_ws_fields=$(echo "$selected_node" | jq -r '[(.transport.type // ""), (.transport.path // "/"), (.transport.headers.Host // "")] | @tsv')
-            local trans_type path host
-            IFS=$'\t' read -r trans_type path host <<< "$_trojan_ws_fields"
-            if [ "$trans_type" == "ws" ]; then
-                if [ -z "$host" ] && [ -f "$MAIN_CLASH_YAML" ]; then
-                    host=$(${YQ_BINARY} eval ".proxies[] | select(.port == $port) | .\"ws-opts\".headers.Host" "$MAIN_CLASH_YAML" 2>/dev/null | head -n 1)
-                fi
-                [ -z "$host" ] || [ "$host" == "null" ] && host="$sni"
-                outbound_json=$(echo "$outbound_json" | jq --arg path "$path" --arg host "$host" \
-                    '.transport = {type:"ws", path:$path, headers:{Host:$host}}')
-            fi
-            ;;
-
-        "hysteria2")
-            # [修复] 放弃对密钥字段使用 @tsv
-            local password=$(echo "$selected_node" | jq -r '.users[0].password')
-            local sni=$(echo "$selected_node" | jq -r '.tls.server_name // ""')
-            local obfs_type=$(echo "$selected_node" | jq -r '.obfs.type // ""')
-            local obfs_pw=$(echo "$selected_node" | jq -r '.obfs.password // ""')
-            if [ -z "$sni" ] && [ -f "$MAIN_CLASH_YAML" ]; then
-                sni=$(${YQ_BINARY} eval ".proxies[] | select(.port == $port) | .sni" "$MAIN_CLASH_YAML" 2>/dev/null | head -n 1)
-            fi
-            [ -z "$sni" ] || [ "$sni" == "null" ] && sni="www.amd.com"
-
-            outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --arg pw "$password" --arg sni "$sni" \
-                '{"type":"hysteria2","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"password":$pw,"tls":{"enabled":true,"server_name":$sni,"insecure":true,"alpn":["h3"]}}')
-            
-            if [ -n "$obfs_type" ] && [ -n "$obfs_pw" ]; then
-                outbound_json=$(echo "$outbound_json" | jq --arg ot "$obfs_type" --arg op "$obfs_pw" '.obfs = {type:$ot, password:$op}')
-            fi
-            ;;
-
-        "tuic")
-            # [修复] 放弃对 UUID/Password 使用 @tsv
-            local uuid=$(echo "$selected_node" | jq -r '.users[0].uuid')
-            local password=$(echo "$selected_node" | jq -r '.users[0].password')
-            local sni=$(echo "$selected_node" | jq -r '.tls.server_name // ""')
-            local cc=$(echo "$selected_node" | jq -r '.congestion_control // "bbr"')
-            
-            if [ -z "$sni" ] && [ -f "$MAIN_CLASH_YAML" ]; then
-                sni=$(${YQ_BINARY} eval ".proxies[] | select(.port == $port) | .sni" "$MAIN_CLASH_YAML" 2>/dev/null | head -n 1)
-            fi
-            [ -z "$sni" ] || [ "$sni" == "null" ] && sni="www.amd.com"
-
-            outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --arg u "$uuid" --arg pw "$password" --arg sni "$sni" --arg cc "$cc" \
-                '{"type":"tuic","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"uuid":$u,"password":$pw,"congestion_control":$cc,"tls":{"enabled":true,"server_name":$sni,"insecure":true,"alpn":["h3"]}}')
-            ;;
-
-        "anytls")
-            # [资源优化] 合并2次jq为1次
-            local password sni
-            IFS=$'\t' read -r password sni <<< "$(echo "$selected_node" | jq -r '[.users[0].password, (.tls.server_name // "")] | @tsv')"
-            if [ -z "$sni" ] && [ -f "$MAIN_CLASH_YAML" ]; then
-                sni=$(${YQ_BINARY} eval ".proxies[] | select(.port == $port) | .sni" "$MAIN_CLASH_YAML" 2>/dev/null | head -n 1)
-            fi
-            [ -z "$sni" ] || [ "$sni" == "null" ] && sni="www.amd.com"
-            outbound_json=$(jq -n --arg ip "$token_addr" --arg p "$port" --arg pw "$password" --arg sni "$sni" \
-                '{"type":"anytls","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"password":$pw,"tls":{"enabled":true,"server_name":$sni,"insecure":true}}')
-            ;;
-            
-        *)
-            _error "暂不支持对协议 [$type] 自动生成 Token。"
-            return
-            ;;
-    esac
+    outbound_json=$(_relay_render_landing_outbound "$selected_node" "$token_addr" "$port" "$node_source" "$tag") || outbound_json=""
     
     if [ -n "$outbound_json" ]; then
         # 密文与解密口令分开展示，避免旧版 ENC:<口令>:<密文> 的伪加密。
@@ -2758,7 +2586,7 @@ _landing_config() {
         fi
         _info "使用说明: 请在中转机上使用 [2] 导入此 Token。"
     else
-        _error "Token 生成失败。"
+        _error "Token 生成失败：协议 [$type] 缺少必要字段，请检查节点配置。"
         _relay_scope_discard "$token_id"
     fi
     
@@ -2770,6 +2598,285 @@ _cleanup_pending_relay_assets() {
     local inbound_tag="$1" listen_port="$2" port_range="$3" cert_path="$4" key_path="$5"
     rm -f -- "$cert_path" "$key_path"
 }
+
+# --- 协议渲染器 ---
+# 同一条链路有三种表示：落地侧 outbound、中转入口 inbound + 分享链接、Clash proxy。
+# 原本三处各写一串 case，6 处 SNI 兜底与 3 处「按端口回查 clash.yaml」逐字复制，
+# 加一个协议要同时改三处，且极易漏改其中一处。这里把协议差异收进渲染器：
+# 调用方只负责取参数与交互，渲染器本身不做 IO、不读全局状态之外的东西，可以直接断言输出。
+
+# clash.yaml 是按端口记录客户端连接信息（server / sni / ws Host）的唯一来源。
+_relay_clash_lookup() { # 端口 yq 表达式 -> 首个非空结果
+    local port="${1:-}" expr="${2:-}" value=""
+    [[ "$port" =~ ^[0-9]+$ ]] || return 0
+    [ -f "${RELAY_CLASH_YAML:-}" ] || return 0
+    [ -f "${YQ_BINARY:-}" ] || return 0
+    value=$("$YQ_BINARY" eval ".proxies[] | select(.port == ${port}) | ${expr}" "$RELAY_CLASH_YAML" 2>/dev/null | head -n 1)
+    [ "$value" = "null" ] && value=""
+    printf '%s' "$value"
+}
+
+# SNI 兜底链只留一处：inbound 自带的 server_name → clash.yaml 同端口记录 → 默认值。
+_relay_resolve_sni() { # inbound JSON 端口 -> SNI
+    local sni=""
+    sni=$(printf '%s' "${1:-}" | jq -r '.tls.server_name // ""' 2>/dev/null)
+    [ "$sni" = "null" ] && sni=""
+    [ -n "$sni" ] || sni=$(_relay_clash_lookup "${2:-}" '.servername // .sni')
+    [ -n "$sni" ] || sni="${RELAY_DEFAULT_SNI:-www.amd.com}"
+    printf '%s' "$sni"
+}
+
+# 落地侧 6 种协议统一从这里出站：调用方只给「节点 + 连接地址 + 端口」。
+_relay_render_landing_outbound() { # inbound JSON 连接地址 端口 [来源 main|relay] [节点 tag]
+    local node="${1:-}" addr="${2:-}" port="${3:-}" source="${4:-main}" tag="${5:-}"
+    local type=""
+    type=$(printf '%s' "$node" | jq -r '.type // ""' 2>/dev/null)
+    case "$type" in
+        vless) _relay_render_landing_vless "$node" "$addr" "$port" "$source" "$tag" ;;
+        shadowsocks) _relay_render_landing_shadowsocks "$node" "$addr" "$port" ;;
+        trojan) _relay_render_landing_trojan "$node" "$addr" "$port" ;;
+        hysteria2) _relay_render_landing_hysteria2 "$node" "$addr" "$port" ;;
+        tuic) _relay_render_landing_tuic "$node" "$addr" "$port" ;;
+        anytls) _relay_render_landing_anytls "$node" "$addr" "$port" ;;
+        *) return 1 ;;
+    esac
+}
+
+# WS 的 Host 与 TLS 的 SNI 都可能只存在于 clash.yaml；inbound 里没存时按端口回查。
+_relay_render_landing_ws() { # outbound JSON inbound JSON 端口 当前 SNI
+    local out="${1:-}" node="${2:-}" port="${3:-}" sni="${4:-}"
+    local trans_type="" path="" host=""
+    IFS=$'\t' read -r trans_type path host <<< \
+        "$(printf '%s' "$node" | jq -r '[(.transport.type // ""), (.transport.path // "/"), (.transport.headers.Host // "")] | @tsv' 2>/dev/null)"
+    [ "$trans_type" = "ws" ] || { printf '%s' "$out"; return 0; }
+    [ -n "$host" ] || host=$(_relay_clash_lookup "$port" '."ws-opts".headers.Host')
+    [ -n "$host" ] || host="$sni"
+    printf '%s' "$out" | jq --arg path "$path" --arg host "$host" \
+        '.transport = {type:"ws", path:$path, headers:{Host:$host}}'
+}
+
+# relay.json 的 VLESS+Reality 入口只存私钥，公钥与 shortId 只出现在分享链接里，
+# 回查链接是不引入新核心调用的唯一来源。
+_landing_reality_link_params() { # inbound tag -> 公钥<TAB>shortId
+    local tag="${1:-}" link params
+    [ -n "$tag" ] || return 1
+    link=$(jq -r --arg t "$tag" '.[$t].link // ""' "${RELAY_AUX_DIR}/relay_links.json" 2>/dev/null)
+    [ -n "$link" ] && [ "$link" != "null" ] || return 1
+    params="${link#*\?}"
+    params="${params%%#*}"
+    printf '%s' "$params" | tr '&' '\n' | awk '
+        /^pbk=/ { pbk = substr($0, 5) }
+        /^sid=/ { sid = substr($0, 5) }
+        END { if (pbk == "") exit 1; printf "%s\t%s\n", pbk, sid }'
+}
+
+_relay_render_landing_vless() { # inbound JSON 连接地址 端口 来源 tag
+    local node="${1:-}" addr="${2:-}" port="${3:-}" source="${4:-main}" tag="${5:-}"
+    local uuid="" flow="" out="" sni="" pbk="" sid=""
+    local utls='{"enabled":true,"fingerprint":"chrome"}'
+    IFS=$'\t' read -r uuid flow <<< \
+        "$(printf '%s' "$node" | jq -r '[.users[0].uuid // "", (.users[0].flow // "")] | @tsv' 2>/dev/null)"
+    [ -n "$uuid" ] || return 1
+    out=$(jq -n --arg ip "$addr" --arg p "$port" --arg u "$uuid" --arg f "$flow" \
+        '{"type":"vless","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"uuid":$u,"flow":$f}') || return 1
+    if printf '%s' "$node" | jq -e '.tls.enabled == true' >/dev/null 2>&1; then
+        sni=$(_relay_resolve_sni "$node" "$port")
+        if printf '%s' "$node" | jq -e '.tls.reality.enabled == true' >/dev/null 2>&1; then
+            if [ "$source" = "relay" ]; then
+                IFS=$'\t' read -r pbk sid < <(_landing_reality_link_params "$tag")
+            elif [ -f "${MAIN_METADATA_FILE:-}" ]; then
+                IFS=$'\t' read -r pbk sid <<< \
+                    "$(jq -r --arg t "$tag" '.[$t] | [(.publicKey // ""), (.shortId // "")] | @tsv' "$MAIN_METADATA_FILE" 2>/dev/null)"
+            fi
+            [ -n "$pbk" ] || _warn "Reality 节点未找到公钥，Token 可能无法连接。"
+            out=$(printf '%s' "$out" | jq --arg sni "$sni" --arg pbk "$pbk" --arg sid "$sid" --argjson utls "$utls" \
+                '.tls = {enabled:true, server_name:$sni, utls:$utls, reality:{enabled:true, public_key:$pbk, short_id:$sid}}') || return 1
+        else
+            out=$(printf '%s' "$out" | jq --arg sni "$sni" --argjson utls "$utls" \
+                '.tls = {enabled:true, server_name:$sni, utls:$utls, insecure:true}') || return 1
+        fi
+    fi
+    _relay_render_landing_ws "$out" "$node" "$port" "$sni"
+}
+
+_relay_render_landing_shadowsocks() { # inbound JSON 连接地址 端口
+    local node="${1:-}" addr="${2:-}" port="${3:-}" method="" password=""
+    # 根密码型 inbound 没有 users[]，method/password 直接挂在 inbound 上。
+    method=$(printf '%s' "$node" | jq -r '.method // ""' 2>/dev/null)
+    password=$(printf '%s' "$node" | jq -r '.password // ""' 2>/dev/null)
+    [ -n "$method" ] || return 1
+    jq -n --arg ip "$addr" --arg p "$port" --arg m "$method" --arg pw "$password" \
+        '{"type":"shadowsocks","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"method":$m,"password":$pw}'
+}
+
+_relay_render_landing_trojan() { # inbound JSON 连接地址 端口
+    local node="${1:-}" addr="${2:-}" port="${3:-}" password="" out="" sni=""
+    password=$(printf '%s' "$node" | jq -r '.users[0].password // ""' 2>/dev/null)
+    [ -n "$password" ] || return 1
+    out=$(jq -n --arg ip "$addr" --arg p "$port" --arg pw "$password" \
+        '{"type":"trojan","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"password":$pw}') || return 1
+    if printf '%s' "$node" | jq -e '.tls.enabled == true' >/dev/null 2>&1; then
+        sni=$(_relay_resolve_sni "$node" "$port")
+        out=$(printf '%s' "$out" | jq --arg sni "$sni" '.tls = {enabled:true, server_name:$sni, insecure:true}') || return 1
+    fi
+    _relay_render_landing_ws "$out" "$node" "$port" "$sni"
+}
+
+_relay_render_landing_hysteria2() { # inbound JSON 连接地址 端口
+    local node="${1:-}" addr="${2:-}" port="${3:-}"
+    local password="" sni="" obfs_type="" obfs_pw="" out=""
+    password=$(printf '%s' "$node" | jq -r '.users[0].password // ""' 2>/dev/null)
+    [ -n "$password" ] || return 1
+    sni=$(_relay_resolve_sni "$node" "$port")
+    obfs_type=$(printf '%s' "$node" | jq -r '.obfs.type // ""' 2>/dev/null)
+    obfs_pw=$(printf '%s' "$node" | jq -r '.obfs.password // ""' 2>/dev/null)
+    out=$(jq -n --arg ip "$addr" --arg p "$port" --arg pw "$password" --arg sni "$sni" \
+        '{"type":"hysteria2","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"password":$pw,"tls":{"enabled":true,"server_name":$sni,"insecure":true,"alpn":["h3"]}}') || return 1
+    if [ -n "$obfs_type" ] && [ -n "$obfs_pw" ]; then
+        out=$(printf '%s' "$out" | jq --arg ot "$obfs_type" --arg op "$obfs_pw" '.obfs = {type:$ot, password:$op}') || return 1
+    fi
+    printf '%s' "$out"
+}
+
+_relay_render_landing_tuic() { # inbound JSON 连接地址 端口
+    local node="${1:-}" addr="${2:-}" port="${3:-}" uuid="" password="" sni="" cc=""
+    uuid=$(printf '%s' "$node" | jq -r '.users[0].uuid // ""' 2>/dev/null)
+    password=$(printf '%s' "$node" | jq -r '.users[0].password // ""' 2>/dev/null)
+    [ -n "$uuid" ] || return 1
+    sni=$(_relay_resolve_sni "$node" "$port")
+    cc=$(printf '%s' "$node" | jq -r '.congestion_control // "bbr"' 2>/dev/null)
+    jq -n --arg ip "$addr" --arg p "$port" --arg u "$uuid" --arg pw "$password" --arg sni "$sni" --arg cc "$cc" \
+        '{"type":"tuic","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"uuid":$u,"password":$pw,"congestion_control":$cc,"tls":{"enabled":true,"server_name":$sni,"insecure":true,"alpn":["h3"]}}'
+}
+
+_relay_render_landing_anytls() { # inbound JSON 连接地址 端口
+    local node="${1:-}" addr="${2:-}" port="${3:-}" password="" sni=""
+    password=$(printf '%s' "$node" | jq -r '.users[0].password // ""' 2>/dev/null)
+    [ -n "$password" ] || return 1
+    sni=$(_relay_resolve_sni "$node" "$port")
+    jq -n --arg ip "$addr" --arg p "$port" --arg pw "$password" --arg sni "$sni" \
+        '{"type":"anytls","tag":"TEMP_TAG","server":$ip,"server_port":($p|tonumber),"password":$pw,"tls":{"enabled":true,"server_name":$sni,"insecure":true}}'
+}
+
+# 入口侧两种表示共用同一份凭据：先出 inbound 与分享链接，再由同一份信封推 Clash proxy，
+# 密码因此只生成一次，不会出现「链接能用、Clash 配置对不上」。
+_relay_render_entry_inbound() { # 入口协议 tag 端口 SNI 证书 私钥 连接地址 节点名 [obfs口令] [跳跃范围]
+    local proto="${1:-}" tag="${2:-}" port="${3:-}" sni="${4:-}" cert="${5:-}" key="${6:-}"
+    local link_ip="${7:-}" name="${8:-}" obfs="${9:-}" hop="${10:-}"
+    # cert_pcs/pin_param 由 Hysteria2 与 AnyTLS 共用，必须在这里统一声明为 local，
+    # 否则从 AnyTLS 分支赋值时会漏成全局变量。
+    local inbound="" link="" extra='{}' cert_pcs="" pin_param=""
+    case "$proto" in
+        vless-reality)
+            local uuid="" pk="" pbk="" sid="" keypair="" flow="xtls-rprx-vision"
+            uuid=$("$SINGBOX_BIN" generate uuid) || return 1
+            keypair=$("$SINGBOX_BIN" generate reality-keypair) || return 1
+            pk=$(printf '%s\n' "$keypair" | awk '/PrivateKey/ {print $2}')
+            pbk=$(printf '%s\n' "$keypair" | awk '/PublicKey/ {print $2}')
+            sid=$("$SINGBOX_BIN" generate rand --hex 8) || return 1
+            inbound=$(jq -n --arg t "$tag" --arg p "$port" --arg u "$uuid" --arg f "$flow" \
+                --arg sn "$sni" --arg pk "$pk" --arg sid "$sid" \
+                '{"type":"vless","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"uuid":$u,"flow":$f}],"tls":{"enabled":true,"server_name":$sn,"reality":{"enabled":true,"handshake":{"server":$sn,"server_port":443},"private_key":$pk,"short_id":[$sid]}}}') || return 1
+            link="vless://${uuid}@${link_ip}:${port}?encryption=none&flow=${flow}&security=reality&sni=${sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#$(_url_encode "$name")"
+            extra=$(jq -cn --arg pbk "$pbk" '{public_key:$pbk}')
+            ;;
+        hysteria2)
+            local password="" obfs_param="" hop_param="" pin_param="" cert_pcs=""
+            password=$("$SINGBOX_BIN" generate rand --hex 16) || return 1
+            [ -n "$obfs" ] && obfs_param="&obfs=salamander&obfs-password=$(_url_encode "$obfs")"
+            [ -n "$hop" ] && hop_param="&mport=${hop}"
+            cert_pcs=$(_cert_sha256_hex "$cert" 2>/dev/null)
+            [ -n "$cert_pcs" ] && pin_param="&pinSHA256=${cert_pcs}"
+            inbound=$(jq -n --arg t "$tag" --arg p "$port" --arg pw "$password" --arg op "$obfs" \
+                --arg sn "$sni" --arg cert "$cert" --arg key "$key" \
+                '{"type":"hysteria2","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"password":$pw}],"tls":{"enabled":true,"server_name":$sn,"alpn":["h3"],"certificate_path":$cert,"key_path":$key}} | if $op != "" then .obfs={type:"salamander",password:$op} else . end') || return 1
+            link="hysteria2://${password}@${link_ip}:${port}?sni=${sni}&insecure=1&up=10000&down=10000${obfs_param}${hop_param}${pin_param}#$(_url_encode "$name")"
+            extra=$(jq -cn --arg op "$obfs" --arg hop "$hop" '{obfs_password:$op, port_range:$hop}')
+            ;;
+        tuic)
+            local uuid="" password=""
+            uuid=$("$SINGBOX_BIN" generate uuid) || return 1
+            password=$("$SINGBOX_BIN" generate rand --hex 16) || return 1
+            inbound=$(jq -n --arg t "$tag" --arg p "$port" --arg u "$uuid" --arg pw "$password" \
+                --arg sn "$sni" --arg cert "$cert" --arg key "$key" \
+                '{"type":"tuic","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"uuid":$u,"password":$pw}],"congestion_control":"bbr","tls":{"enabled":true,"server_name":$sn,"alpn":["h3"],"certificate_path":$cert,"key_path":$key}}') || return 1
+            link="tuic://${uuid}:${password}@${link_ip}:${port}?sni=${sni}&alpn=h3&congestion_control=bbr&udp_relay_mode=native&allow_insecure=1#$(_url_encode "$name")"
+            ;;
+        anytls)
+            # 沿用既有约定：AnyTLS 的密码取核心生成的 UUID 形态，长度足够且便于复制。
+            local password=""
+            password=$("$SINGBOX_BIN" generate uuid) || return 1
+            inbound=$(jq -n --arg t "$tag" --arg p "$port" --arg pw "$password" \
+                --arg sn "$sni" --arg cert "$cert" --arg key "$key" \
+                '{"type":"anytls","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"name":"default","password":$pw}],"padding_scheme":["stop=2","0=100-200","1=100-200"],"tls":{"enabled":true,"server_name":$sn,"certificate_path":$cert,"key_path":$key}}') || return 1
+            cert_pcs=$(_cert_sha256_hex "$cert" 2>/dev/null)
+            [ -n "$cert_pcs" ] && pin_param="&pcs=${cert_pcs}"
+            link="anytls://${password}@${link_ip}:${port}?security=tls&sni=${sni}&insecure=1&type=tcp${pin_param}#$(_url_encode "$name")"
+            ;;
+        shadowsocks)
+            local method="aes-256-gcm" password="" userinfo=""
+            password=$("$SINGBOX_BIN" generate rand --hex 16) || return 1
+            inbound=$(jq -n --arg t "$tag" --arg p "$port" --arg m "$method" --arg pw "$password" \
+                '{"type":"shadowsocks","tag":$t,"listen":"::","listen_port":($p|tonumber),"method":$m,"password":$pw}') || return 1
+            userinfo=$(printf '%s' "${method}:${password}" | base64 | tr -d '\n\r ' | tr '+/' '-_' | tr -d '=')
+            link="ss://${userinfo}@${link_ip}:${port}#$(_url_encode "$name")"
+            ;;
+        *) return 1 ;;
+    esac
+    [ -n "$inbound" ] && [ -n "$link" ] || return 1
+    jq -cn --argjson inbound "$inbound" --arg link "$link" --argjson extra "$extra" \
+        '{inbound:$inbound, link:$link} + $extra'
+}
+
+_relay_render_entry_proxy() { # 入口协议 入口信封 JSON 连接地址 节点名 -> Clash proxy JSON
+    local proto="${1:-}" envelope="${2:-}" server="${3:-}" name="${4:-}"
+    local inbound="" port="" uuid="" password="" sn="" flow="" sid="" pbk="" obfs="" hop="" method=""
+    inbound=$(printf '%s' "$envelope" | jq -c '.inbound // empty' 2>/dev/null)
+    [ -n "$inbound" ] || return 1
+    port=$(printf '%s' "$inbound" | jq -r '.listen_port // ""')
+    case "$proto" in
+        vless-reality)
+            uuid=$(printf '%s' "$inbound" | jq -r '.users[0].uuid // ""')
+            flow=$(printf '%s' "$inbound" | jq -r '.users[0].flow // ""')
+            sn=$(printf '%s' "$inbound" | jq -r '.tls.server_name // ""')
+            sid=$(printf '%s' "$inbound" | jq -r '.tls.reality.short_id[0] // ""')
+            pbk=$(printf '%s' "$envelope" | jq -r '.public_key // ""')
+            jq -n --arg n "$name" --arg s "$server" --arg p "$port" --arg u "$uuid" --arg sn "$sn" \
+                --arg pbk "$pbk" --arg sid "$sid" --arg flow "$flow" \
+                '{name:$n,type:"vless",server:$s,port:($p|tonumber),uuid:$u,tls:true,udp:true,network:"tcp",flow:$flow,servername:$sn,"client-fingerprint":"chrome","reality-opts":{"public-key":$pbk,"short-id":$sid}}'
+            ;;
+        hysteria2)
+            password=$(printf '%s' "$inbound" | jq -r '.users[0].password // ""')
+            sn=$(printf '%s' "$inbound" | jq -r '.tls.server_name // ""')
+            obfs=$(printf '%s' "$envelope" | jq -r '.obfs_password // ""')
+            hop=$(printf '%s' "$envelope" | jq -r '.port_range // ""')
+            jq -n --arg n "$name" --arg s "$server" --arg p "$port" --arg pw "$password" --arg sn "$sn" \
+                --arg op "$obfs" --arg hop "$hop" \
+                '{name:$n,type:"hysteria2",server:$s,port:($p|tonumber),password:$pw,sni:$sn,"skip-cert-verify":true,alpn:["h3"]} | if $op != "" then .obfs="salamander" | .["obfs-password"]=$op else . end | if $hop != "" then .ports=$hop else . end'
+            ;;
+        tuic)
+            uuid=$(printf '%s' "$inbound" | jq -r '.users[0].uuid // ""')
+            password=$(printf '%s' "$inbound" | jq -r '.users[0].password // ""')
+            sn=$(printf '%s' "$inbound" | jq -r '.tls.server_name // ""')
+            jq -n --arg n "$name" --arg s "$server" --arg p "$port" --arg u "$uuid" --arg pw "$password" --arg sn "$sn" \
+                '{name:$n,type:"tuic",server:$s,port:($p|tonumber),uuid:$u,password:$pw,sni:$sn,"skip-cert-verify":true,alpn:["h3"],"udp-relay-mode":"native","congestion-controller":"bbr"}'
+            ;;
+        anytls)
+            password=$(printf '%s' "$inbound" | jq -r '.users[0].password // ""')
+            sn=$(printf '%s' "$inbound" | jq -r '.tls.server_name // ""')
+            jq -n --arg n "$name" --arg s "$server" --arg p "$port" --arg pw "$password" --arg sn "$sn" \
+                '{name:$n,type:"anytls",server:$s,port:($p|tonumber),password:$pw,"client-fingerprint":"chrome",udp:true,sni:$sn,alpn:["h2","http/1.1"],"skip-cert-verify":true}'
+            ;;
+        shadowsocks)
+            password=$(printf '%s' "$inbound" | jq -r '.password // ""')
+            method=$(printf '%s' "$inbound" | jq -r '.method // ""')
+            jq -n --arg n "$name" --arg s "$server" --arg p "$port" --arg m "$method" --arg pw "$password" \
+                '{name:$n,type:"ss",server:$s,port:($p|tonumber),cipher:$m,password:$pw,udp:true}'
+            ;;
+        *) return 1 ;;
+    esac
+}
+# --- 协议渲染器结束 ---
 
 # --- UDP 兼容矩阵 ---
 # 入口决定链路封装走 TCP 还是 QUIC，落地决定 UDP 能不能透传出去；
@@ -2964,12 +3071,10 @@ _finalize_relay_setup() {
     # 更新 outbound_json 中的 tag
     outbound_json=$(echo "$outbound_json" | jq --arg t "$outbound_tag" '.tag = $t')
 
-    # 1. 生成 Inbound (本机入口)
-    local inbound_json=""
-    local link=""
-    local keypair=""
-    local pbk=""
-    
+    # 1. 生成 Inbound (本机入口) 与分享链接
+    local inbound_json="" link="" proxy_json="" envelope=""
+    local obfs_password="" port_range="" hop_start="" hop_end=""
+
     # 证书处理 (仅中转入口使用)
     local cert_path="${RELAY_AUX_DIR}/${inbound_tag}.pem"
     local key_path="${RELAY_AUX_DIR}/${inbound_tag}.key"
@@ -2984,31 +3089,15 @@ _finalize_relay_setup() {
         chmod 600 "$cert_path" "$key_path" 2>/dev/null || true
     fi
 
-    # 构造路由规则内容 (修复：定义被误删的变量)
+    # 构造路由规则内容
     local rule_json=$(jq -n --arg it "$inbound_tag" --arg ot "$outbound_tag" '{"inbound": $it, "outbound": $ot}')
     
     # 客户端连接地址已在生成配置前确认；IPv6 分享链接需要加方括号。
     local link_ip="$relay_server_ip"; [[ "$relay_server_ip" == *":"* ]] && link_ip="[$relay_server_ip]"
-    
-    if [ "$relay_type" == "vless-reality" ]; then
-        local uuid=$($SINGBOX_BIN generate uuid)
-        keypair=$($SINGBOX_BIN generate reality-keypair)
-        local pk=$(echo "$keypair" | awk '/PrivateKey/ {print $2}')
-        pbk=$(echo "$keypair" | awk '/PublicKey/ {print $2}')
-        local sid=$($SINGBOX_BIN generate rand --hex 8)
-        
-        # 默认开启 XTLS-Vision 流控
-        local flow="xtls-rprx-vision"
 
-        inbound_json=$(jq -n --arg t "$inbound_tag" --arg p "$listen_port" --arg u "$uuid" --arg f "$flow" --arg sn "$entrance_sni" --arg pk "$pk" --arg sid "$sid" \
-            '{"type":"vless","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"uuid":$u,"flow":$f}],"tls":{"enabled":true,"server_name":$sn,"reality":{"enabled":true,"handshake":{"server":$sn,"server_port":443},"private_key":$pk,"short_id":[$sid]}}}')
-             
-        link="vless://${uuid}@${link_ip}:${listen_port}?encryption=none&flow=${flow}&security=reality&sni=${entrance_sni}&fp=chrome&pbk=${pbk}&sid=${sid}&type=tcp#$(_url_encode "${node_name}")"
-        
-    elif [ "$relay_type" == "hysteria2" ]; then
-        local password=$($SINGBOX_BIN generate rand --hex 16)
-        local obfs_password="" obfs_choice="" obfs_param=""
-
+    # Hysteria2 的混淆与跳跃端口必须先问清再渲染：渲染器只做拼装，不读终端也不做冲突检测。
+    if [ "$relay_type" = "hysteria2" ]; then
+        local obfs_choice="" hop_choice=""
         if ! read -r -p "是否为本 Hysteria2 中转入口开启 QUIC 流量混淆 (salamander)? (y/N): " obfs_choice; then
             _cleanup_pending_relay_assets "$inbound_tag" "$listen_port" "" "$cert_path" "$key_path"
             return 1
@@ -3020,17 +3109,14 @@ _finalize_relay_setup() {
                 _cleanup_pending_relay_assets "$inbound_tag" "$listen_port" "" "$cert_path" "$key_path"
                 return 1
             fi
-            obfs_param="&obfs=salamander&obfs-password=$(_url_encode "$obfs_password")"
         fi
-        
-        local hop_str=""
-        local port_range=""
+
         read -p "是否为本 Hysteria2 中转入口开启跳跃端口? (y/N): " hop_choice
         if [[ "$hop_choice" == "y" || "$hop_choice" == "Y" ]]; then
             read -p "请输入接收跳转端口范围 (例如 40000-45000): " port_range
             if [[ "$port_range" =~ ^([0-9]+)-([0-9]+)$ ]]; then
-                local hop_start="${BASH_REMATCH[1]}"
-                local hop_end="${BASH_REMATCH[2]}"
+                hop_start="${BASH_REMATCH[1]}"
+                hop_end="${BASH_REMATCH[2]}"
                 if [ "$hop_start" -lt 1 ] || [ "$hop_end" -gt 65535 ] || [ "$hop_start" -gt "$hop_end" ]; then
                     _warn "跳跃端口范围无效，已取消该功能。"
                     port_range=""
@@ -3054,85 +3140,24 @@ _finalize_relay_setup() {
                         fi
                     fi
                 fi
-                
-                if [ -n "$port_range" ]; then
-                    hop_str="&mport=${port_range}"
-                fi
             else
                 _warn "跳跃端口格式错误，已取消该功能。"
                 port_range=""
             fi
         fi
-        
-        inbound_json=$(jq -n --arg t "$inbound_tag" --arg p "$listen_port" --arg pw "$password" --arg op "$obfs_password" --arg sn "$entrance_sni" --arg cert "$cert_path" --arg key "$key_path" \
-            '{"type":"hysteria2","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"password":$pw}],"tls":{"enabled":true,"server_name":$sn,"alpn":["h3"],"certificate_path":$cert,"key_path":$key}} | if $op != "" then .obfs={type:"salamander",password:$op} else . end')
+    fi
 
-        local cert_pcs=$(_cert_sha256_hex "$cert_path")
-        local pin_param=""
-        [ -n "$cert_pcs" ] && pin_param="&pinSHA256=${cert_pcs}"
-        link="hysteria2://${password}@${link_ip}:${listen_port}?sni=${entrance_sni}&insecure=1&up=10000&down=10000${obfs_param}${hop_str}${pin_param}#$(_url_encode "${node_name}")"
-        
-    elif [ "$relay_type" == "tuic" ]; then
-        local uuid=$($SINGBOX_BIN generate uuid)
-        local password=$($SINGBOX_BIN generate rand --hex 16)
-        inbound_json=$(jq -n --arg t "$inbound_tag" --arg p "$listen_port" --arg u "$uuid" --arg pw "$password" --arg sn "$entrance_sni" --arg cert "$cert_path" --arg key "$key_path" \
-            '{"type":"tuic","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"uuid":$u,"password":$pw}],"congestion_control":"bbr","tls":{"enabled":true,"server_name":$sn,"alpn":["h3"],"certificate_path":$cert,"key_path":$key}}')
-            
-        link="tuic://${uuid}:${password}@${link_ip}:${listen_port}?sni=${entrance_sni}&alpn=h3&congestion_control=bbr&udp_relay_mode=native&allow_insecure=1#$(_url_encode "${node_name}")"
-        
-    elif [ "$relay_type" == "anytls" ]; then
-        local password=$($SINGBOX_BIN generate uuid)
-        inbound_json=$(jq -n --arg t "$inbound_tag" --arg p "$listen_port" --arg pw "$password" --arg sn "$entrance_sni" --arg cert "$cert_path" --arg key "$key_path" \
-            '{"type":"anytls","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"name":"default","password":$pw}],"padding_scheme":["stop=2","0=100-200","1=100-200"],"tls":{"enabled":true,"server_name":$sn,"certificate_path":$cert,"key_path":$key}}')
-            
-        local cert_pcs=$(_cert_sha256_hex "$cert_path")
-        local pin_param=""
-        [ -n "$cert_pcs" ] && pin_param="&pcs=${cert_pcs}"
-        link="anytls://${password}@${link_ip}:${listen_port}?security=tls&sni=${entrance_sni}&insecure=1&type=tcp${pin_param}#$(_url_encode "${node_name}")"
-        
-    elif [ "$relay_type" == "shadowsocks" ]; then
-        local method="aes-256-gcm"
-        local password=$($SINGBOX_BIN generate rand --hex 16)
-        inbound_json=$(jq -n --arg t "$inbound_tag" --arg p "$listen_port" --arg m "$method" --arg pw "$password" \
-            '{"type":"shadowsocks","tag":$t,"listen":"::","listen_port":($p|tonumber),"method":$m,"password":$pw}')
-            
-        local userinfo=$(printf '%s' "${method}:${password}" | base64 | tr -d '\n\r ' | tr '+/' '-_' | tr -d '=')
-        link="ss://${userinfo}@${link_ip}:${listen_port}#$(_url_encode "${node_name}")"
+    # 入站、分享链接、Clash 节点由渲染器一次算出：三者共用同一份凭据，不会各生成一次而对不上。
+    envelope=$(_relay_render_entry_inbound "$relay_type" "$inbound_tag" "$listen_port" "$entrance_sni" \
+        "$cert_path" "$key_path" "$link_ip" "$node_name" "$obfs_password" "$port_range") || envelope=""
+    if [ -z "$envelope" ]; then
+        _error "无法生成中转入口配置"
+        _cleanup_pending_relay_assets "$inbound_tag" "$listen_port" "${port_range:-}" "$cert_path" "$key_path"
+        return 1
     fi
-    
-    # 构造 Clash 客户端节点，随后与 config/metadata 一起事务提交。
-    local proxy_json=""
-    if [ "$relay_type" == "vless-reality" ]; then
-        local uuid=$(echo "$inbound_json" | jq -r '.users[0].uuid')
-        local sn=$(echo "$inbound_json" | jq -r '.tls.server_name')
-        local flow=$(echo "$inbound_json" | jq -r '.users[0].flow')
-        local pk=$(echo "$inbound_json" | jq -r '.tls.reality.private_key')
-        local sid=$(echo "$inbound_json" | jq -r '.tls.reality.short_id[0]')
-        local pbk=$(echo "$keypair" | awk '/PublicKey/ {print $2}')
-        proxy_json=$(jq -n --arg n "$node_name" --arg s "$relay_server_ip" --arg p "$listen_port" --arg u "$uuid" --arg sn "$sn" --arg pbk "$pbk" --arg sid "$sid" --arg flow "$flow" \
-            '{name:$n,type:"vless",server:$s,port:($p|tonumber),uuid:$u,tls:true,udp:true,network:"tcp",flow:$flow,servername:$sn,"client-fingerprint":"chrome","reality-opts":{"public-key":$pbk,"short-id":$sid}}')
-    elif [ "$relay_type" == "hysteria2" ]; then
-        local password=$(echo "$inbound_json" | jq -r '.users[0].password')
-        local sn=$(echo "$inbound_json" | jq -r '.tls.server_name')
-        proxy_json=$(jq -n --arg n "$node_name" --arg s "$relay_server_ip" --arg p "$listen_port" --arg pw "$password" --arg sn "$sn" --arg op "$obfs_password" --arg hop "$port_range" \
-            '{name:$n,type:"hysteria2",server:$s,port:($p|tonumber),password:$pw,sni:$sn,"skip-cert-verify":true,alpn:["h3"]} | if $op != "" then .obfs="salamander" | .["obfs-password"]=$op else . end | if $hop != "" then .ports=$hop else . end')
-    elif [ "$relay_type" == "tuic" ]; then
-        local uuid=$(echo "$inbound_json" | jq -r '.users[0].uuid')
-        local password=$(echo "$inbound_json" | jq -r '.users[0].password')
-        local sn=$(echo "$inbound_json" | jq -r '.tls.server_name')
-        proxy_json=$(jq -n --arg n "$node_name" --arg s "$relay_server_ip" --arg p "$listen_port" --arg u "$uuid" --arg pw "$password" --arg sn "$sn" \
-            '{name:$n,type:"tuic",server:$s,port:($p|tonumber),uuid:$u,password:$pw,sni:$sn,"skip-cert-verify":true,alpn:["h3"],"udp-relay-mode":"native","congestion-controller":"bbr"}')
-    elif [ "$relay_type" == "anytls" ]; then
-        local password=$(echo "$inbound_json" | jq -r '.users[0].password')
-        local sn=$(echo "$inbound_json" | jq -r '.tls.server_name')
-        proxy_json=$(jq -n --arg n "$node_name" --arg s "$relay_server_ip" --arg p "$listen_port" --arg pw "$password" --arg sn "$sn" \
-            '{name:$n,type:"anytls",server:$s,port:($p|tonumber),password:$pw,"client-fingerprint":"chrome",udp:true,sni:$sn,alpn:["h2","http/1.1"],"skip-cert-verify":true}')
-    elif [ "$relay_type" == "shadowsocks" ]; then
-        local password=$(echo "$inbound_json" | jq -r '.password')
-        local method=$(echo "$inbound_json" | jq -r '.method')
-        proxy_json=$(jq -n --arg n "$node_name" --arg s "$relay_server_ip" --arg p "$listen_port" --arg m "$method" --arg pw "$password" \
-            '{name:$n,type:"ss",server:$s,port:($p|tonumber),cipher:$m,password:$pw,udp:true}')
-    fi
+    inbound_json=$(printf '%s' "$envelope" | jq -c '.inbound')
+    link=$(printf '%s' "$envelope" | jq -r '.link')
+    proxy_json=$(_relay_render_entry_proxy "$relay_type" "$envelope" "$relay_server_ip" "$node_name") || proxy_json=""
     if [ -z "$proxy_json" ]; then
         _error "无法生成中转客户端配置"
         _cleanup_pending_relay_assets "$inbound_tag" "$listen_port" "${port_range:-}" "$cert_path" "$key_path"
@@ -5171,7 +5196,7 @@ _menu() {
         echo -e "${CYAN}"
         echo "  ╔═══════════════════════════════════════╗"
         echo "  ║       singbox-lite 进阶转发管理       ║"
-        echo "  ║                (v30)                  ║"
+        echo "  ║                (v31)                  ║"
         echo "  ╚═══════════════════════════════════════╝"
         echo -e "${NC}"
 

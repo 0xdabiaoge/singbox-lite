@@ -111,6 +111,8 @@ case "${1:-}" in
         case "${2:-}" in
             uuid) printf '%s\n' "${STUB_UUID}" ;;
             rand) printf 'abcdef0123456789abcdef0123456789\n' ;;
+            # Reality 公钥/私钥成对输出，供入口渲染器抽字段，不依赖真实核心。
+            reality-keypair) printf 'PrivateKey: PRIVKEY-FIXTURE\nPublicKey: PUBKEY-FIXTURE\n' ;;
             *) exit 1 ;;
         esac
         ;;
@@ -521,6 +523,168 @@ check "https 落地同样告警" "warn" "$(_relay_udp_matrix tuic https | head -
 check "选择入口后调用矩阵" "yes" \
     "$(printf '%s\n' "$finalize_src" | grep -q '_relay_udp_matrix_print "\$relay_type" "\$dest_label"' && echo yes || echo no)"
 
+# --- 11. 协议渲染器 ------------------------------------------------------
+# 三种表示（落地 outbound / 入口 inbound+链接 / Clash proxy）由同一批渲染器产出：
+# 这里断言协议字段真的落到对应位置，而不是靠源码里有没有某个字符串。
+echo '== 协议渲染器 =='
+awk '/^# --- 协议渲染器 ---$/,/^# --- 协议渲染器结束 ---$/' "$ROOT/advanced_relay.sh" > "$WORK/renderers.sh"
+[ -s "$WORK/renderers.sh" ] || { echo "抽取协议渲染器块失败" >&2; exit 1; }
+load advanced_relay.sh _url_encode
+# 指纹只验证「被写进链接」，不依赖 openssl 与真实证书。
+_cert_sha256_hex() { printf '%s' 'feedface'; }
+# shellcheck disable=SC1090
+. "$WORK/renderers.sh"
+# 渲染器把 WS 的 path（形如 /ray）原样交给 jq；MSYS 会把这种以 / 开头的参数
+# 当成路径改写成 D:/...，这里关掉转换才能断言真实值（Linux 上本就没有该转换）。
+export MSYS_NO_PATHCONV=1
+
+RELAY_CLASH_YAML="$SINGBOX_DIR/clash.yaml"
+MAIN_METADATA_FILE="$SINGBOX_DIR/metadata.json"
+RELAY_DEFAULT_SNI="www.amd.com"
+cat > "$WORK/bin-yq" <<'EOS'
+#!/usr/bin/env bash
+printf '%s\n' "${STUB_YQ_VALUE:-}"
+EOS
+chmod 755 "$WORK/bin-yq"
+STUB_YQ_VALUE=""
+export STUB_YQ_VALUE
+rm -f "$RELAY_CLASH_YAML"
+
+# --- 11.1 落地侧出站 ------------------------------------------------------
+jq -n '{"vless-443":{publicKey:"PUBKEY-FIXTURE",shortId:"ab12"}}' > "$MAIN_METADATA_FILE"
+node_reality=$(jq -cn '{type:"vless",tag:"vless-443",listen_port:443,
+    users:[{uuid:"11111111-2222-3333-4444-555555555555",flow:"xtls-rprx-vision"}],
+    tls:{enabled:true,server_name:"www.example.com",reality:{enabled:true}}}')
+out=$(_relay_render_landing_outbound "$node_reality" "192.0.2.10" 443 main "vless-443")
+check "VLESS Reality 出站类型" "vless" "$(printf '%s' "$out" | jq -r '.type')"
+check "VLESS Reality 保留 flow" "xtls-rprx-vision" "$(printf '%s' "$out" | jq -r '.flow')"
+check "VLESS Reality 从 metadata 取公钥" "PUBKEY-FIXTURE" "$(printf '%s' "$out" | jq -r '.tls.reality.public_key')"
+check "VLESS Reality 不写 insecure" "false" "$(printf '%s' "$out" | jq -r '.tls.insecure // false')"
+check "出站端口是数字" "number" "$(printf '%s' "$out" | jq -r '.server_port | type')"
+
+node_ws=$(jq -cn '{type:"vless",tag:"vless-ws",listen_port:8443,
+    users:[{uuid:"11111111-2222-3333-4444-555555555555"}],
+    tls:{enabled:true,server_name:"www.example.com"},transport:{type:"ws",path:"/ray"}}')
+out=$(_relay_render_landing_outbound "$node_ws" "192.0.2.10" 8443)
+check "WS Host 缺省回落到 SNI" "www.example.com" "$(printf '%s' "$out" | jq -r '.transport.headers.Host')"
+check "WS path 保留" "/ray" "$(printf '%s' "$out" | jq -r '.transport.path')"
+check "非 Reality 的 TLS 写 insecure" "true" "$(printf '%s' "$out" | jq -r '.tls.insecure')"
+
+# clash.yaml 里只有端口与客户端字段，inbound 没存时按端口回查。
+printf 'proxies: []\n' > "$RELAY_CLASH_YAML"
+YQ_BINARY="$WORK/bin-yq"
+STUB_YQ_VALUE="clash.example.net"
+node_bare=$(jq -cn '{type:"vless",tag:"v",listen_port:8444,
+    users:[{uuid:"11111111-2222-3333-4444-555555555555"}],tls:{enabled:true},transport:{type:"ws"}}')
+out=$(_relay_render_landing_outbound "$node_bare" "192.0.2.10" 8444)
+check "clash 记录作为 SNI" "clash.example.net" "$(printf '%s' "$out" | jq -r '.tls.server_name')"
+check "clash 记录填入 WS Host" "clash.example.net" "$(printf '%s' "$out" | jq -r '.transport.headers.Host')"
+STUB_YQ_VALUE="null"
+out=$(_relay_render_landing_outbound "$(printf '%s' "$node_bare" | jq -c '.listen_port = 8445')" "192.0.2.10" 8445)
+check "clash 返回 null 时回落默认 SNI" "www.amd.com" "$(printf '%s' "$out" | jq -r '.tls.server_name')"
+YQ_BINARY=""
+rm -f "$RELAY_CLASH_YAML"
+
+node_ss=$(jq -cn '{type:"shadowsocks",tag:"ss-8388",listen_port:8388,method:"aes-256-gcm",password:"pw-fixture"}')
+check "SS 出站取根级 method" "aes-256-gcm" \
+    "$(printf '%s' "$(_relay_render_landing_outbound "$node_ss" "192.0.2.10" 8388)" | jq -r '.method')"
+check "SS 出站取根级 password" "pw-fixture" \
+    "$(printf '%s' "$(_relay_render_landing_outbound "$node_ss" "192.0.2.10" 8388)" | jq -r '.password')"
+
+node_trojan=$(jq -cn '{type:"trojan",tag:"trojan-9443",listen_port:9443,
+    users:[{password:"pw-fixture"}],tls:{enabled:true,server_name:"www.example.com"}}')
+out=$(_relay_render_landing_outbound "$node_trojan" "192.0.2.10" 9443)
+check "Trojan 出站带 TLS" "www.example.com" "$(printf '%s' "$out" | jq -r '.tls.server_name')"
+check "Trojan 出站 TLS 为 insecure" "true" "$(printf '%s' "$out" | jq -r '.tls.insecure')"
+
+node_hy2=$(jq -cn '{type:"hysteria2",tag:"hy2-5000",listen_port:5000,
+    users:[{password:"pw-fixture"}],tls:{enabled:true,server_name:"www.example.com"},
+    obfs:{type:"salamander",password:"obfs-fixture"}}')
+out=$(_relay_render_landing_outbound "$node_hy2" "192.0.2.10" 5000)
+check "HY2 出站固定 alpn=h3" "h3" "$(printf '%s' "$out" | jq -r '.tls.alpn[0]')"
+check "HY2 出站保留 obfs" "salamander" "$(printf '%s' "$out" | jq -r '.obfs.type')"
+
+node_tuic=$(jq -cn '{type:"tuic",tag:"tuic-6000",listen_port:6000,
+    users:[{uuid:"11111111-2222-3333-4444-555555555555",password:"pw-fixture"}],
+    tls:{enabled:true,server_name:"www.example.com"},congestion_control:"cubic"}')
+check "TUIC 出站沿用节点拥塞控制" "cubic" \
+    "$(printf '%s' "$(_relay_render_landing_outbound "$node_tuic" "192.0.2.10" 6000)" | jq -r '.congestion_control')"
+
+node_anytls=$(jq -cn '{type:"anytls",tag:"anytls-7000",listen_port:7000,
+    users:[{password:"pw-fixture"}],tls:{enabled:true,server_name:"www.example.com"}}')
+check "AnyTLS 出站带 TLS 域名" "www.example.com" \
+    "$(printf '%s' "$(_relay_render_landing_outbound "$node_anytls" "192.0.2.10" 7000)" | jq -r '.tls.server_name')"
+
+_relay_render_landing_outbound '{"type":"wireguard"}' "192.0.2.10" 1234 >/dev/null 2>&1; rc=$?
+check_rc "未支持协议不产出出站" 1 "$rc"
+
+# --- 11.2 入口侧三种表示 --------------------------------------------------
+env_vless=$(_relay_render_entry_inbound vless-reality vless-reality-in-20000 20000 \
+    www.example.com "$WORK/c.pem" "$WORK/c.key" 192.0.2.10 relay-node)
+check "VLESS 入口 inbound 类型" "vless" "$(printf '%s' "$env_vless" | jq -r '.inbound.type')"
+check "VLESS 入口监听端口" "20000" "$(printf '%s' "$env_vless" | jq -r '.inbound.listen_port')"
+check "VLESS 入口只写私钥" "PRIVKEY-FIXTURE" "$(printf '%s' "$env_vless" | jq -r '.inbound.tls.reality.private_key')"
+check "分享链接带公钥" "yes" \
+    "$(printf '%s' "$env_vless" | jq -r '.link' | grep -q 'pbk=PUBKEY-FIXTURE' && echo yes || echo no)"
+check "信封暴露公钥供 Clash 复用" "PUBKEY-FIXTURE" "$(printf '%s' "$env_vless" | jq -r '.public_key')"
+vless_proxy=$(_relay_render_entry_proxy vless-reality "$env_vless" 192.0.2.10 relay-node)
+check "Clash 节点公钥与信封一致" "PUBKEY-FIXTURE" "$(printf '%s' "$vless_proxy" | jq -r '."reality-opts"."public-key"')"
+check "Clash 节点端口取 inbound" "20000" "$(printf '%s' "$vless_proxy" | jq -r '.port')"
+check "Clash 节点 uuid 与 inbound 一致" "$(printf '%s' "$env_vless" | jq -r '.inbound.users[0].uuid')" \
+    "$(printf '%s' "$vless_proxy" | jq -r '.uuid')"
+
+env_hy2=$(_relay_render_entry_inbound hysteria2 hy2-in-21000 21000 www.example.com \
+    "$WORK/c.pem" "$WORK/c.key" 192.0.2.10 relay-node "obfs-fixture" "40000-41000")
+check "HY2 入口 inbound 带 obfs" "obfs-fixture" "$(printf '%s' "$env_hy2" | jq -r '.inbound.obfs.password')"
+check "HY2 链接带混淆参数" "yes" \
+    "$(printf '%s' "$env_hy2" | jq -r '.link' | grep -q 'obfs=salamander' && echo yes || echo no)"
+check "HY2 链接带跳跃范围" "yes" \
+    "$(printf '%s' "$env_hy2" | jq -r '.link' | grep -q 'mport=40000-41000' && echo yes || echo no)"
+check "HY2 链接带证书指纹" "yes" \
+    "$(printf '%s' "$env_hy2" | jq -r '.link' | grep -q 'pinSHA256=feedface' && echo yes || echo no)"
+check "HY2 信封记住跳跃范围" "40000-41000" "$(printf '%s' "$env_hy2" | jq -r '.port_range')"
+hy2_proxy=$(_relay_render_entry_proxy hysteria2 "$env_hy2" 192.0.2.10 relay-node)
+check "HY2 Clash 节点带跳跃端口" "40000-41000" "$(printf '%s' "$hy2_proxy" | jq -r '.ports')"
+check "HY2 Clash 节点带混淆密码" "obfs-fixture" "$(printf '%s' "$hy2_proxy" | jq -r '."obfs-password"')"
+check "HY2 Clash 密码与 inbound 一致" "$(printf '%s' "$env_hy2" | jq -r '.inbound.users[0].password')" \
+    "$(printf '%s' "$hy2_proxy" | jq -r '.password')"
+
+env_tuic=$(_relay_render_entry_inbound tuic tuic-in-22000 22000 www.example.com \
+    "$WORK/c.pem" "$WORK/c.key" 192.0.2.10 relay-node)
+check "TUIC Clash uuid 与 inbound 一致" "$(printf '%s' "$env_tuic" | jq -r '.inbound.users[0].uuid')" \
+    "$(_relay_render_entry_proxy tuic "$env_tuic" 192.0.2.10 relay-node | jq -r '.uuid')"
+
+env_anytls=$(_relay_render_entry_inbound anytls anytls-in-22500 22500 www.example.com \
+    "$WORK/c.pem" "$WORK/c.key" 192.0.2.10 relay-node)
+check "AnyTLS 入口带填充方案" "true" \
+    "$(printf '%s' "$env_anytls" | jq -r '(.inbound.padding_scheme | length) > 0')"
+check "AnyTLS 链接带证书指纹" "yes" \
+    "$(printf '%s' "$env_anytls" | jq -r '.link' | grep -q 'pcs=feedface' && echo yes || echo no)"
+
+env_ss=$(_relay_render_entry_inbound shadowsocks ss-in-23000 23000 "" "" "" 192.0.2.10 relay-node)
+ss_link=$(printf '%s' "$env_ss" | jq -r '.link')
+ss_userinfo=${ss_link#ss://}
+ss_userinfo=${ss_userinfo%@*}
+while [ $(( ${#ss_userinfo} % 4 )) -ne 0 ]; do ss_userinfo="${ss_userinfo}="; done
+check "SS 分享链接可解出 method:password" "aes-256-gcm:$(printf '%s' "$env_ss" | jq -r '.inbound.password')" \
+    "$(printf '%s' "$ss_userinfo" | tr '_-' '/+' | base64 -d 2>/dev/null)"
+check "SS Clash 密码与 inbound 一致" "$(printf '%s' "$env_ss" | jq -r '.inbound.password')" \
+    "$(_relay_render_entry_proxy shadowsocks "$env_ss" 192.0.2.10 relay-node | jq -r '.password')"
+
+_relay_render_entry_inbound wireguard wg-in-1 1 s c k 192.0.2.10 n >/dev/null 2>&1; rc=$?
+check_rc "未知入口协议不产出信封" 1 "$rc"
+_relay_render_entry_proxy wireguard '{"inbound":{"listen_port":1}}' 192.0.2.10 n >/dev/null 2>&1; rc=$?
+check_rc "未知入口协议不产出 Clash 节点" 1 "$rc"
+
+# 结构约束：两处调用点都必须走渲染器，不再各自维护一份协议 case。
+check "落地机改调渲染器" "yes" \
+    "$(printf '%s\n' "$landing" | grep -q '_relay_render_landing_outbound' && echo yes || echo no)"
+check "落地机不再逐协议回查 clash" "0" \
+    "$(printf '%s\n' "$landing" | grep -c 'select(.port ==' || true)"
+check "入口侧改调渲染器" "yes" \
+    "$(printf '%s\n' "$finalize_src" | grep -q '_relay_render_entry_inbound' && echo yes || echo no)"
+check "入口侧不再逐协议拼分享链接" "0" \
+    "$(printf '%s\n' "$finalize_src" | grep -c 'vless://' || true)"
 printf '\n'
 if [ "$fail" -eq 0 ]; then
     echo "全部通过"
