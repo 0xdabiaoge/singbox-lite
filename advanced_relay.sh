@@ -59,6 +59,12 @@ RELAY_CONFIG_FILE="${RELAY_AUX_DIR}/relay.json"
 RELAY_TOKEN_FILE="${RELAY_AUX_DIR}/relay_tokens.json"
 # 中转侧待回收台账（[10] 用）：删除链路只把编号标记为 released，不随链路一起消失。
 RELAY_TOKEN_REF_FILE="${RELAY_AUX_DIR}/relay_token_refs.json"
+# ENC3 把 PBKDF2 迭代数写进 Token 头部；显式指定才能避免不同 openssl 默认值不一致。
+RELAY_TOKEN_CIPHER_ITER="${RELAY_TOKEN_CIPHER_ITER:-210000}"
+# 旧版 ENC（口令内嵌）与裸 Base64/明文的移除时间点；到期后需重新生成 ENC3。
+RELAY_TOKEN_LEGACY_REMOVAL_DATE="${RELAY_TOKEN_LEGACY_REMOVAL_DATE:-2027-06-30}"
+# _relay_token_decode 的归因结果：ok|no-pass|format|corrupt|passphrase|legacy-expired
+RELAY_TOKEN_REASON=""
 STATE_LOCK_FILE="${SINGBOX_DIR}/.singboxlite.lock"
 RUN_DIR="/run/singboxlite"
 SINGBOX_PID_FILE="${RUN_DIR}/sing-box.pid"
@@ -2137,27 +2143,178 @@ _relay_scope_unbind() { # 凭据编号
     return 0
 }
 
-# Token 的四种来路只在解码方式上不同：ENC2（口令分离）、旧版 ENC（口令内嵌）、
-# 裸 base64、明文 JSON。抽成一个函数，测试才能覆盖真实分支而不是比对源码字符串。
-_relay_token_decrypt() { # Token 文本 口令 -> stdout；解不出来时输出为空
-    local token="${1:-}" pass="${2:-}" body=""
+# Token 的来路按解码方式分：ENC3（本版，头部带迭代数与明文摘要）、ENC2（口令分离）、
+# 旧版 ENC（口令内嵌）、裸 base64、明文 JSON。抽成一个函数，测试才能覆盖真实分支，
+# 而不是比对源码字符串。ENC3 的明文摘要正是为了把「口令错」与「Token 被截断」分开报：
+# 结构完整却解不出、或解出的内容与摘要不符，才归因于口令；结构本身坏了就是复制不全。
+RELAY_TOKEN_CIPHER_ITER="${RELAY_TOKEN_CIPHER_ITER:-210000}"
+RELAY_TOKEN_LEGACY_REMOVAL_DATE="${RELAY_TOKEN_LEGACY_REMOVAL_DATE:-2027-06-30}"
+RELAY_TOKEN_REASON=""
+
+# openssl 的 -a 输出解出来必然以 "Salted__" 开头，其后密文是 16 字节的整数倍。
+# 先验结构再解密，密文被截断时才能提示"重新复制"而不是去怀疑口令。
+_relay_token_cipher_intact() { # base64 密文
+    local hex bytes
+    [ -n "${1:-}" ] || return 1
+    # -v 必须加：od 默认会把重复行折叠成 *，长度就算不出来了。
+    hex=$(printf '%s' "$1" | base64 -d 2>/dev/null | od -An -v -tx1 | tr -d ' \n') || return 1
+    [ -n "$hex" ] || return 1
+    case "$hex" in 53616c7465645f5f*) ;; *) return 1 ;; esac
+    bytes=$(( ${#hex} / 2 ))
+    [ "$bytes" -gt 16 ] && [ $(( (bytes - 16) % 16 )) -eq 0 ]
+}
+
+_relay_token_digest() { # 明文 -> 小写十六进制 SHA-256
+    printf '%s' "${1:-}" | openssl dgst -sha256 2>/dev/null | awk '{print tolower($NF)}'
+}
+
+# 旧格式移除时间点：到期后默认拒绝，管理机可用 SINGBOXLITE_TOKEN_LEGACY=1 临时放行。
+# 返回 0 表示应当拒绝。ISO 日期按字典序比较即可，不需要 date -d。
+_relay_token_legacy_blocked() {
+    local deadline="${RELAY_TOKEN_LEGACY_REMOVAL_DATE:-2027-06-30}"
+    [ "${SINGBOXLITE_TOKEN_LEGACY:-0}" = "1" ] && return 1
+    [[ "$(date +%Y-%m-%d 2>/dev/null)" > "$deadline" ]]
+}
+
+_relay_token_decode() { # Token 口令 输出变量名 -> 明文写进变量，RELAY_TOKEN_REASON 说明结果
+    local token="${1:-}" pass="${2:-}" outvar="${3:-RELAY_TOKEN_PLAIN}"
+    local body="" head="" rest="" decoded="" digest="" iter="" meta=""
+    RELAY_TOKEN_REASON=""
+    printf -v "$outvar" '%s' ""
     case "$token" in
+        ENC3:*)
+            rest="${token#ENC3:}"
+            # 分段必须用模式匹配：cut 在缺分隔符时会把整串当第 2 段，截断的 Token 会被误判成密文损坏。
+            case "$rest" in
+                *:*) ;;
+                *) RELAY_TOKEN_REASON="format"; return 1 ;;
+            esac
+            head="${rest%%:*}"
+            body="${rest#*:}"
+            case "$body" in
+                *:*) RELAY_TOKEN_REASON="format"; return 1 ;;
+            esac
+            if [ -z "$head" ] || [ -z "$body" ]; then
+                RELAY_TOKEN_REASON="format"
+                return 1
+            fi
+            meta=$(printf '%s' "$head" | base64 -d 2>/dev/null)
+            # 头部字段全部来自对端，宁可当不可信输入校验，也不要直接拼进 openssl 参数。
+            if ! printf '%s' "$meta" | jq -e '
+                (.v == 3)
+                and (.alg == "aes-256-cbc")
+                and (.iter | type == "number" and . >= 1000 and . <= 5000000 and floor == .)
+                and (.digest | type == "string" and test("^[0-9a-f]{64}$"))
+            ' >/dev/null 2>&1; then
+                RELAY_TOKEN_REASON="format"
+                return 1
+            fi
+            iter=$(printf '%s' "$meta" | jq -r '.iter')
+            digest=$(printf '%s' "$meta" | jq -r '.digest')
+            if [ -z "$pass" ]; then
+                RELAY_TOKEN_REASON="no-pass"
+                return 1
+            fi
+            if ! _relay_token_cipher_intact "$body"; then
+                RELAY_TOKEN_REASON="corrupt"
+                return 1
+            fi
+            decoded=$(printf '%s' "$body" |
+                openssl enc -aes-256-cbc -pbkdf2 -iter "$iter" -d -a -A -pass fd:3 3<<<"$pass" 2>/dev/null)
+            if [ -z "$decoded" ] || [ "$(_relay_token_digest "$decoded")" != "$digest" ]; then
+                RELAY_TOKEN_REASON="passphrase"
+                return 1
+            fi
+            RELAY_TOKEN_REASON="ok"
+            printf -v "$outvar" '%s' "$decoded"
+            ;;
         ENC2:*)
-            [ -n "$pass" ] || return 0
-            printf '%s' "${token#ENC2:}" |
-                openssl enc -aes-256-cbc -pbkdf2 -d -a -A -pass fd:3 3<<<"$pass" 2>/dev/null
+            # ENC2 没有摘要也没有显式迭代数，只能尽力而为：结构坏了归 corrupt，解不出归 passphrase。
+            if [ -z "$pass" ]; then
+                RELAY_TOKEN_REASON="no-pass"
+                return 1
+            fi
+            body="${token#ENC2:}"
+            if ! _relay_token_cipher_intact "$body"; then
+                RELAY_TOKEN_REASON="corrupt"
+                return 1
+            fi
+            decoded=$(printf '%s' "$body" |
+                openssl enc -aes-256-cbc -pbkdf2 -d -a -A -pass fd:3 3<<<"$pass" 2>/dev/null)
+            if [ -z "$decoded" ]; then
+                RELAY_TOKEN_REASON="passphrase"
+                return 1
+            fi
+            RELAY_TOKEN_REASON="ok"
+            printf -v "$outvar" '%s' "$decoded"
             ;;
         ENC:*)
+            if _relay_token_legacy_blocked; then
+                RELAY_TOKEN_REASON="legacy-expired"
+                return 1
+            fi
             # 旧版把口令和密文一起塞在 Token 里，只能拆开用。
             pass=$(printf '%s' "$token" | cut -d':' -f2)
             body=$(printf '%s' "$token" | cut -d':' -f3-)
-            printf '%s' "$body" |
-                openssl enc -aes-256-cbc -pbkdf2 -d -a -A -pass fd:3 3<<<"$pass" 2>/dev/null
+            if ! _relay_token_cipher_intact "$body"; then
+                RELAY_TOKEN_REASON="corrupt"
+                return 1
+            fi
+            decoded=$(printf '%s' "$body" |
+                openssl enc -aes-256-cbc -pbkdf2 -d -a -A -pass fd:3 3<<<"$pass" 2>/dev/null)
+            if [ -z "$decoded" ]; then
+                RELAY_TOKEN_REASON="passphrase"
+                return 1
+            fi
+            RELAY_TOKEN_REASON="ok"
+            printf -v "$outvar" '%s' "$decoded"
             ;;
         *)
-            printf '%s' "$token" | base64 -d 2>/dev/null
+            if _relay_token_legacy_blocked; then
+                RELAY_TOKEN_REASON="legacy-expired"
+                return 1
+            fi
+            # 明文 JSON 是更早的历史 Token（裸 outbound），直接放行。
+            if printf '%s' "$token" | jq -e . >/dev/null 2>&1; then
+                RELAY_TOKEN_REASON="ok"
+                printf -v "$outvar" '%s' "$token"
+                return 0
+            fi
+            decoded=$(printf '%s' "$token" | base64 -d 2>/dev/null)
+            if [ -n "$decoded" ] && printf '%s' "$decoded" | jq -e . >/dev/null 2>&1; then
+                RELAY_TOKEN_REASON="ok"
+                printf -v "$outvar" '%s' "$decoded"
+                return 0
+            fi
+            RELAY_TOKEN_REASON="format"
+            return 1
             ;;
     esac
+}
+
+_relay_token_encrypt() { # 载荷 口令 -> ENC3:<头部>:<密文>；失败时输出为空
+    local payload="${1:-}" pass="${2:-}" iter="${RELAY_TOKEN_CIPHER_ITER:-210000}"
+    local digest="" body="" head=""
+    [ -n "$payload" ] && [ -n "$pass" ] || return 1
+    digest=$(_relay_token_digest "$payload")
+    [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+    body=$(printf '%s' "$payload" |
+        openssl enc -aes-256-cbc -pbkdf2 -iter "$iter" -salt -a -A -pass fd:3 3<<<"$pass" 2>/dev/null)
+    [ -n "$body" ] || return 1
+    # base64 默认按 76 列折行，头部要单行才能塞进 Token。
+    head=$(printf '{"v":3,"alg":"aes-256-cbc","iter":%s,"digest":"%s"}' "$iter" "$digest" |
+        base64 | tr -d '\n\r ')
+    [ -n "$head" ] || return 1
+    printf 'ENC3:%s:%s' "$head" "$body"
+}
+
+_relay_token_decrypt() { # Token 文本 口令 -> stdout 明文；解不出来时输出为空
+    local plain=""
+    _relay_token_decode "${1:-}" "${2:-}" plain || true
+    if [ -n "$plain" ]; then
+        printf '%s' "$plain"
+    fi
+    return 0
 }
 
 # 落地机看不到中转机的台账，跨机回收只能由人把编号粘过来。
@@ -2581,13 +2738,14 @@ _landing_config() {
             return
         fi
         passphrase=$(openssl rand -hex 32) || { _error "生成 Token 口令失败"; _relay_scope_discard "$token_id"; return; }
-        encrypted_token=$(printf '%s' "$token_payload" | openssl enc -aes-256-cbc -pbkdf2 -salt -a -A -pass fd:3 3<<<"$passphrase" 2>/dev/null)
+        encrypted_token=$(_relay_token_encrypt "$token_payload" "$passphrase")
         if [ -n "$encrypted_token" ]; then
-            local token_final="ENC2:${encrypted_token}"
+            local token_final="$encrypted_token"
             echo -e "\n  ${GREEN}成功！全协议加密 Token 已生成:${NC}"
             echo -e "  Token: ${YELLOW}${token_final}${NC}"
             echo -e "  解密口令: ${YELLOW}${passphrase}${NC}\n"
             _warn "请通过不同渠道传递 Token 与解密口令；二者同时泄露等同于该链路凭据泄露。"
+            _info "格式 ENC3：头部记录 PBKDF2 迭代数与明文摘要，导入时口令错误与 Token 被截断会分别报错。"
             if [ "$token_scope" = "user" ]; then
                 _info "该 Token 只携带链路专属凭据（编号 ${token_id}）；回收权限请在本机【进阶功能】-> [9] 撤销。"
             else
@@ -2612,6 +2770,52 @@ _cleanup_pending_relay_assets() {
     local inbound_tag="$1" listen_port="$2" port_range="$3" cert_path="$4" key_path="$5"
     rm -f -- "$cert_path" "$key_path"
 }
+
+# --- UDP 兼容矩阵 ---
+# 入口决定链路封装走 TCP 还是 QUIC，落地决定 UDP 能不能透传出去；
+# 只有两侧都支持时，QUIC/DNS/游戏这类 UDP 流量才过得去，否则只有 TCP 可用。
+_relay_udp_entry_capable() { # 入口协议
+    case "${1:-}" in
+        hysteria2|tuic) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+_relay_udp_landing_capable() { # 落地协议（http 覆盖 http/https 代理）
+    case "${1:-}" in
+        vless|shadowsocks|trojan|hysteria2|tuic) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+_relay_udp_matrix() { # 入口协议 落地协议 -> 一行一条「级别<TAB>文本」
+    local entry="${1:-}" landing="${2:-}"
+    if _relay_udp_entry_capable "$entry" && ! _relay_udp_landing_capable "$landing"; then
+        printf 'warn\t入口 %s 走 UDP，但落地 %s 不支持 UDP：QUIC/DNS/游戏等 UDP 流量会在中转处失败，仅 TCP 可用。\n' \
+            "$entry" "$landing"
+        printf 'info\t如需 UDP 直通，可换支持 UDP 的落地，或把入口改为 VLESS+Reality / AnyTLS / Shadowsocks。\n'
+    fi
+    if [ "$entry" = "hysteria2" ] && [ "$landing" = "hysteria2" ]; then
+        printf 'warn\t入口与落地都是 Hysteria2：QUIC 套 QUIC，双层拥塞控制与 MTU 开销会压低吞吐并放大抖动。\n'
+    fi
+    if _relay_udp_entry_capable "$entry" && _relay_udp_landing_capable "$landing"; then
+        printf 'info\t入口与落地均支持 UDP，UDP 流量可直通。\n'
+    fi
+    return 0
+}
+
+_relay_udp_matrix_print() { # 入口协议 落地协议
+    local level text
+    while IFS=$'\t' read -r level text; do
+        [ -n "$text" ] || continue
+        if [ "$level" = "warn" ]; then
+            _warn "$text"
+        else
+            _info "$text"
+        fi
+    done < <(_relay_udp_matrix "${1:-}" "${2:-}")
+}
+# --- UDP 兼容矩阵结束 ---
 
 # --- 通用：完成中转配置 (Inbound + Outbound写入) ---
 # 参数: $1=落地 outbound JSON, $2=落地元信息 JSON（token_id/token_scope/landing_inbound，可省略）
@@ -2676,7 +2880,10 @@ _finalize_relay_setup() {
         5) relay_type="shadowsocks" ;;
         *) _error "无效选项"; return 1 ;;
     esac
-    
+
+    # 入口定 UDP/QUIC 之后才能判组合：两类协议两侧都要支持，UDP 才真的能过。
+    _relay_udp_matrix_print "$relay_type" "$dest_label"
+
     # 分享链接和 Clash 使用客户端连接中转入口的地址，不能假定出口 IP 就是入口 IP。
     local detected_relay_ip relay_server_ip input_relay_ip
     detected_relay_ip=$(_get_public_ip)
@@ -3124,30 +3331,61 @@ _relay_config() {
     
     if [ -z "$token_input" ]; then _error "输入为空。"; read -r -p "  按回车键返回..."; return; fi
     
-    local decoded_json="" token_passphrase=""
+    local decoded_json="" token_passphrase="" token_reason=""
 
-    if [[ "$token_input" == ENC2:* ]]; then
-        _info "检测到新版分离式加密 Token。"
-        read -r -s -p "  请输入单独收到的解密口令: " token_passphrase
-        echo ""
-    elif [[ "$token_input" == ENC:* ]]; then
-        _warn "检测到旧版 Token：它把密钥与密文放在一起，不具备有效保密性。"
-        _warn "本次仍兼容导入，之后请重新生成 ENC2 Token。"
-    fi
-    decoded_json=$(_relay_token_decrypt "$token_input" "$token_passphrase") || decoded_json=""
+    case "$token_input" in
+        ENC3:*)
+            _info "检测到 ENC3 Token（头部含 PBKDF2 迭代数与明文摘要）。"
+            read -r -s -p "  请输入单独收到的解密口令: " token_passphrase
+            echo ""
+            ;;
+        ENC2:*)
+            _info "检测到 ENC2 Token。"
+            _warn "ENC2 不带明文摘要：口令错误与 Token 截断无法区分，建议在落地机重新生成为 ENC3。"
+            read -r -s -p "  请输入单独收到的解密口令: " token_passphrase
+            echo ""
+            ;;
+        ENC:*)
+            _warn "检测到旧版 Token：它把密钥与密文放在一起，不具备有效保密性。"
+            _warn "该格式将于 ${RELAY_TOKEN_LEGACY_REMOVAL_DATE} 停止支持，请重新生成 ENC3 Token。"
+            ;;
+        *)
+            _warn "检测到未加密 Token（裸 Base64/明文），建议在落地机重新生成加密版本。"
+            _warn "该格式将于 ${RELAY_TOKEN_LEGACY_REMOVAL_DATE} 停止支持。"
+            ;;
+    esac
+    _relay_token_decode "$token_input" "$token_passphrase" decoded_json || true
+    token_reason="${RELAY_TOKEN_REASON:-}"
     if [ -z "$decoded_json" ] || ! printf '%s' "$decoded_json" | jq . >/dev/null 2>&1; then
-        case "$token_input" in
-            ENC2:*) _error "Token 解密失败！密钥可能不正确。" ;;
-            ENC:*) _error "旧版 Token 解密失败" ;;
-            *) _error "Token 无效或无法解码！" ;;
+        case "$token_reason" in
+            no-pass)
+                _error "缺少解密口令：加密 Token 必须搭配落地机单独给出的口令。"
+                ;;
+            format)
+                _error "Token 格式无法识别：请确认完整复制（加密 Token 形如 ENC3:<头部>:<密文>）。"
+                ;;
+            corrupt)
+                _error "Token 密文结构损坏（多半是复制时被截断或缺字符），请重新完整复制。"
+                ;;
+            passphrase)
+                _error "解密口令不正确：Token 结构完整，但用该口令解不出内容。"
+                ;;
+            legacy-expired)
+                _error "旧版 Token（口令内嵌 / 未加密）已于 ${RELAY_TOKEN_LEGACY_REMOVAL_DATE} 停止支持。"
+                _warn "请在落地机重新生成 ENC3 Token；确需临时导入可设置 SINGBOXLITE_TOKEN_LEGACY=1。"
+                ;;
+            *)
+                _error "Token 无效或无法解码！"
+                ;;
         esac
         read -r -p "  按回车键返回..."
         return
     fi
     case "$token_input" in
-        ENC2:*) _success "Token 解密成功。" ;;
+        ENC3:*) _success "Token 解密成功。" ;;
+        ENC2:*) _success "Token 解密成功（ENC2，建议重新生成 ENC3）。" ;;
         ENC:*) ;;
-        *) _warn "检测到旧版未加密 Token，建议在落地机重新生成加密版本。" ;;
+        *) ;;
     esac
     
     # 新版 Token 是 {token_version,token_id,scope,landing,outbound} 信封；
@@ -4933,7 +5171,7 @@ _menu() {
         echo -e "${CYAN}"
         echo "  ╔═══════════════════════════════════════╗"
         echo "  ║       singbox-lite 进阶转发管理       ║"
-        echo "  ║                (v29)                  ║"
+        echo "  ║                (v30)                  ║"
         echo "  ╚═══════════════════════════════════════╝"
         echo -e "${NC}"
 

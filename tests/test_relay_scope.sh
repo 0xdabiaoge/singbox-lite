@@ -6,7 +6,9 @@
 #         撤销只摘除专属用户，且拒绝把节点用户清空；
 #         Token 信封与旧版裸 outbound 双向兼容；
 #         生成流程结构：专属凭据先于 Token 加密；landing 快照把两份文件一起恢复。
-#         多跳：落地节点来源枚举 main|relay，凭据写回对应配置并随快照恢复。
+#         多跳：落地节点来源枚举 main|relay，凭据写回对应配置并随快照恢复；
+#         Token 格式：ENC3 头部带迭代数与明文摘要，解不出来时能分因（format/corrupt/passphrase/no-pass）；
+#         UDP 矩阵：入口 UDP × 落地是否支持 UDP 的组合告警。
 # 依赖: bash、jq、sed、grep、awk、mktemp、od
 # 用法: bash tests/test_relay_scope.sh
 set -uo pipefail
@@ -268,7 +270,7 @@ landing=$(sed -n '/^_landing_config() {$/,/^}$/p' "$ROOT/advanced_relay.sh")
 [ -n "$landing" ] || { echo "抽取 _landing_config 失败" >&2; exit 1; }
 bind_line=$(printf '%s\n' "$landing" | grep -n '_relay_scope_bind "\$selected_node"' | head -n 1 | cut -d: -f1)
 payload_line=$(printf '%s\n' "$landing" | grep -n '_relay_token_payload' | head -n 1 | cut -d: -f1)
-encrypt_line=$(printf '%s\n' "$landing" | grep -n 'openssl enc -aes-256-cbc' | head -n 1 | cut -d: -f1)
+encrypt_line=$(printf '%s\n' "$landing" | grep -n '_relay_token_encrypt' | head -n 1 | cut -d: -f1)
 check "生成 Token 前先绑定专属凭据" "yes" \
     "$([ -n "$bind_line" ] && [ -n "$payload_line" ] && [ "${bind_line:-0}" -lt "${payload_line:-0}" ] && echo yes || echo no)"
 check "加密的是信封而不是裸 outbound" "yes" \
@@ -346,13 +348,67 @@ check "导入侧解析 Token 信封" "yes" \
 # --- 7. Token 解码分支 ---------------------------------------------------
 echo '== Token 解码 =='
 token_json='{"token_version":2,"token_id":"abcdef123456","scope":"user","landing":{"inbound_tag":"vless-443"},"outbound":{}}'
-# 口令走 -pass fd:3（不落 ps/历史），但原生 Windows 版 openssl 拿不到 MSYS 的 fd 3，
-# 这两条断言只在 Linux（CI 与目标平台）上执行。
+# 头部只做 base64，不需要真加解密，所以结构类归因在任何平台都能跑。
+mk_enc3_head() { # 摘要 -> base64 头部（单行）
+    printf '{"v":3,"alg":"aes-256-cbc","iter":210000,"digest":"%s"}' "$1" | base64 | tr -d '\n\r '
+}
+fake_digest=$(printf 'a%.0s' {1..64})
+fake_head=$(mk_enc3_head "$fake_digest")
+
+out=""
+_relay_token_decode "ENC3:${fake_head}" "" out || true
+check "ENC3 缺密文段归因 format" "format" "$RELAY_TOKEN_REASON"
+out=""
+_relay_token_decode "ENC3:${fake_head}:AAAA" "" out || true
+check "ENC3 缺口令归因 no-pass" "no-pass" "$RELAY_TOKEN_REASON"
+out=""
+_relay_token_decode "ENC3:${fake_head}:AAAA" "tk-pass" out || true
+check "ENC3 密文结构损坏归因 corrupt" "corrupt" "$RELAY_TOKEN_REASON"
+bad_head=$(printf '{"v":9,"alg":"aes-256-cbc","iter":210000,"digest":"%s"}' "$fake_digest" | base64 | tr -d '\n\r ')
+out=""
+_relay_token_decode "ENC3:${bad_head}:AAAA" "tk-pass" out || true
+check "ENC3 未知版本归因 format" "format" "$RELAY_TOKEN_REASON"
+
+check "旧格式截止后默认拒绝" "yes" \
+    "$(RELAY_TOKEN_LEGACY_REMOVAL_DATE=2000-01-01 _relay_token_legacy_blocked && echo yes || echo no)"
+check "旧格式截止前不拦" "no" \
+    "$(RELAY_TOKEN_LEGACY_REMOVAL_DATE=2999-01-01 _relay_token_legacy_blocked && echo yes || echo no)"
+check "放行开关可绕过截止日期" "no" \
+    "$(RELAY_TOKEN_LEGACY_REMOVAL_DATE=2000-01-01 SINGBOXLITE_TOKEN_LEGACY=1 _relay_token_legacy_blocked && echo yes || echo no)"
+check "过期 ENC 归因 legacy-expired" "legacy-expired" \
+    "$(RELAY_TOKEN_LEGACY_REMOVAL_DATE=2000-01-01; _relay_token_decode 'ENC:abc:AAAA' '' out || true; printf '%s' "$RELAY_TOKEN_REASON")"
+
+# 口令与摘要是真加解密：口令走 -pass fd:3（不落 ps/历史），
+# 而原生 Windows 版 openssl 拿不到 MSYS 的 fd 3，这组断言只在 Linux（CI 与目标平台）执行。
 case "$(uname -s)" in
     CYGWIN*|MINGW*|MSYS*)
-        echo 'skip  ENC2 / ENC 解密用例（MSYS 下 openssl 读不到 fd 3）'
+        echo 'skip  ENC3 / ENC2 / ENC 加解密用例（MSYS 下 openssl 读不到 fd 3）'
         ;;
     *)
+        enc3=$(_relay_token_encrypt "$token_json" "tk-pass")
+        enc3_head=$(printf '%s' "$enc3" | cut -d: -f2)
+        enc3_body=$(printf '%s' "$enc3" | cut -d: -f3-)
+        check "ENC3 前缀" "ENC3" "${enc3%%:*}"
+        check "ENC3 头部版本" "3" "$(printf '%s' "$enc3_head" | base64 -d | jq -r '.v')"
+        check "ENC3 头部记录显式迭代数" "$RELAY_TOKEN_CIPHER_ITER" \
+            "$(printf '%s' "$enc3_head" | base64 -d | jq -r '.iter')"
+        check "ENC3 头部摘要与明文一致" "$(_relay_token_digest "$token_json")" \
+            "$(printf '%s' "$enc3_head" | base64 -d | jq -r '.digest')"
+        out=""
+        _relay_token_decode "$enc3" "tk-pass" out && rc=0 || rc=1
+        check_rc "ENC3 正确口令可解出" 0 "$rc"
+        check "ENC3 解出信封" "$token_json" "$out"
+        check "ENC3 正确口令归因 ok" "ok" "$RELAY_TOKEN_REASON"
+        out=""
+        _relay_token_decode "$enc3" "wrong-pass" out && rc=0 || rc=1
+        check_rc "ENC3 口令错误返回非零" 1 "$rc"
+        check "ENC3 口令错误归因 passphrase" "passphrase" "$RELAY_TOKEN_REASON"
+        out=""
+        _relay_token_decode "ENC3:${enc3_head}:${enc3_body:0:40}" "tk-pass" out || true
+        check "ENC3 密文截断归因 corrupt" "corrupt" "$RELAY_TOKEN_REASON"
+        check "ENC3 经兼容出口可解出" "$token_json" "$(_relay_token_decrypt "$enc3" "tk-pass")"
+
+        # 旧格式在截止日期前必须继续可用，否则升级本身就会断掉未迁移的链路。
         enc2_body=$(printf '%s' "$token_json" | openssl enc -aes-256-cbc -pbkdf2 -a -A -pass fd:3 3<<<"tk-pass")
         check "ENC2 口令分离可解出信封" "$token_json" "$(_relay_token_decrypt "ENC2:$enc2_body" "tk-pass")"
         # 口令错误时 openssl 会吐出一段乱码而不是空串，生产侧真正判定的是「解出来是不是合法 JSON」。
@@ -443,6 +499,27 @@ _txn_finish "$relay_dir" >/dev/null 2>&1 || true
 
 check "生成 Token 时把来源传给绑定" "yes" \
     "$(printf '%s\n' "$landing" | grep -q '_relay_scope_bind "\$selected_node" "\$tag" "\$scope_user_json" "\$token_id" "\$node_source"' && echo yes || echo no)"
+
+# --- 10. UDP 兼容矩阵 ----------------------------------------------------
+echo '== UDP 兼容矩阵 =='
+for fn in _relay_udp_entry_capable _relay_udp_landing_capable _relay_udp_matrix; do
+    fn_src=$(sed -n "/^${fn}() {/,/^}$/p" "$ROOT/advanced_relay.sh")
+    [ -n "$fn_src" ] || { echo "抽取 ${fn} 失败" >&2; exit 1; }
+    eval "$fn_src"
+done
+
+check "HY2 入口 + HTTP 落地首行是 warn" "warn" "$(_relay_udp_matrix hysteria2 http | head -n 1 | cut -f1)"
+check "TUIC 入口 + AnyTLS 落地报 UDP 不可用" "yes" \
+    "$(_relay_udp_matrix tuic anytls | grep -q '不支持 UDP' && echo yes || echo no)"
+check "HY2 落地提示 QUIC 套 QUIC" "yes" \
+    "$(_relay_udp_matrix hysteria2 hysteria2 | grep -q 'QUIC 套 QUIC' && echo yes || echo no)"
+check "TCP 入口 + UDP 落地不告警" "" "$(_relay_udp_matrix vless-reality hysteria2 | grep '^warn' || true)"
+check "TUIC 入口 + VLESS 落地提示可直通" "yes" \
+    "$(_relay_udp_matrix tuic vless | grep -q '可直通' && echo yes || echo no)"
+check "SS 入口 + SS 落地无输出" "" "$(_relay_udp_matrix shadowsocks shadowsocks)"
+check "https 落地同样告警" "warn" "$(_relay_udp_matrix tuic https | head -n 1 | cut -f1)"
+check "选择入口后调用矩阵" "yes" \
+    "$(printf '%s\n' "$finalize_src" | grep -q '_relay_udp_matrix_print "\$relay_type" "\$dest_label"' && echo yes || echo no)"
 
 printf '\n'
 if [ "$fail" -eq 0 ]; then

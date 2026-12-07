@@ -94,6 +94,29 @@
 - `_relay_scope_txn_snapshot <dir> relay` 改为快照 `relay.json` + `relay_tokens.json` 并登记类型 `landing-relay`；`_txn_restore_state` 对应要求 `(relay tokens)`，`relay` 键仍触发恢复后重启。
 - 落地仍不支持 Shadowsocks 根密码型入口的专属用户（该 inbound 没有 `users[]`），此时复用节点自身凭据并给出警告——与主配置节点行为一致。
 
+### 2.10 Token 格式：ENC3 与错误分因
+
+- 前缀与结构：`ENC3:<base64 头部>:<base64 密文>`。头部是单行 JSON `{"v":3,"alg":"aes-256-cbc","iter":210000,"digest":"<sha256>"}`，`digest` 是**明文载荷**的 SHA-256。
+- 生成：`_relay_token_encrypt` 先算摘要，再用 `openssl enc -aes-256-cbc -pbkdf2 -iter $RELAY_TOKEN_CIPHER_ITER -salt -a -A -pass fd:3` 加密；口令仍走 fd 3，不出现在 `ps`/历史。
+- 解码：`_relay_token_decode <token> <pass> <输出变量>`，结果归因写进 `RELAY_TOKEN_REASON`：
+  - `format`：分段缺失/多余、头部不是合法 JSON、版本或算法不认识、摘要不是 64 位十六进制；
+  - `corrupt`：密文 base64 解不出 `Salted__` 魔数，或去掉 16 字节盐后不是 16 的整数倍——即"复制不全"；
+  - `no-pass`：Token 已加密，但调用方没有提供解密口令；
+  - `passphrase`：结构完整却解不出，或解出的内容与头部摘要不符；
+  - `legacy-expired`：旧格式且已过移除时间点。
+- `_relay_token_decrypt` 保留为兼容出口（stdout 明文，失败为空），供既有调用点与测试使用。
+- 旧格式移除时间点：`RELAY_TOKEN_LEGACY_REMOVAL_DATE`（默认 `2027-06-30`）。到期后 `ENC:`（口令内嵌）与裸 Base64/明文默认拒绝导入，可用 `SINGBOXLITE_TOKEN_LEGACY=1` 临时放行。`ENC2` 仍被支持，但会提示重新生成（它没有摘要，无法区分口令错与截断）。
+
+### 2.11 UDP 兼容矩阵
+
+- `_relay_udp_entry_capable`：入口是否走 UDP —— Hysteria2、TUIC 为是。
+- `_relay_udp_landing_capable`：落地能否透传 UDP —— VLESS、Shadowsocks、Trojan、Hysteria2、TUIC 为是；AnyTLS 与 HTTP/HTTPS 代理为否。
+- `_relay_udp_matrix <入口> <落地>` 输出 `warn<TAB>文本` / `info<TAB>文本` 行，`_relay_udp_matrix_print` 负责着色打印，`_finalize_relay_setup` 在选完入口协议后调用。三条结论：
+  - 入口 UDP + 落地不支持 UDP → 告警：UDP 流量会在中转处失败，仅 TCP 可用，并给出改法；
+  - Hysteria2 → Hysteria2 → 告警：QUIC 套 QUIC，双层拥塞控制与 MTU 开销压低吞吐；
+  - 两侧都支持 UDP → 提示 UDP 可直通。
+- 矩阵只做提示、不阻断创建：落地不支持 UDP 时 TCP 仍然可用，强行拒绝会挡掉只想跑 TCP 的场景。
+
 ## 3. 为何目前这样是成立的
 
 1. **落地侧不被迫改主流程**：Token 仍是"客户端配置 + 凭据"的打包，落地侧的增删改逻辑不为中转单独开口子；P0-2 只在生成 Token 时追加一个专属用户（见 2.7），一台机器可以只当落地、只当中转或兼任。
@@ -138,15 +161,17 @@
 - 现状：入口侧（Hysteria2/TUIC/AnyTLS）一律自签证书，客户端只能 `skip-cert-verify`/`insecure`/pin；落地侧的真证书同样被写成 `insecure: true`。而 HTTPS 代理导入已有"探测证书 → 严格校验 → 仅当用户明确同意才跳过"的完整实现（`_https_proxy_fetch_cert` / `_review_https_proxy_tls` / `_cert_sha256_hex`）。
 - 方案：把同一策略扩展到这两种场景；同机兼作伪装站时优先复用 ACME 证书，并按证书来源推导 `insecure`/`pinSHA256`。
 
-### P2-3 UDP 兼容矩阵
+### P2-3 UDP 兼容矩阵（已完成）
 
-- 现状：只在落地为 HTTP/HTTPS 代理时提示不支持 UDP；未按"入口传输(UDP) × 落地是否支持 UDP"的组合校验，且 Hysteria2 → Hysteria2 属于 QUIC 套 QUIC。
-- 方案：创建前按矩阵给出警告或拒绝，并对双层 QUIC 给出吞吐提示。
+- 现状（改造前）：只在落地为 HTTP/HTTPS 代理时提示不支持 UDP；未按"入口传输(UDP) × 落地是否支持 UDP"的组合校验，且 Hysteria2 → Hysteria2 属于 QUIC 套 QUIC。
+- 方案：新增 `_relay_udp_matrix`，按入口协议与落地协议组合出结论，`_finalize_relay_setup` 选完入口后即打印。入口走 UDP（Hysteria2/TUIC）而落地不支持 UDP（AnyTLS、HTTP/HTTPS 代理）时告警并给出改法；Hysteria2 → Hysteria2 单独提示双层 QUIC 的吞吐代价；两侧都支持时提示 UDP 可直通。详见 2.11。
+- 验收：`tests/test_relay_scope.sh` 断言 8 种组合的级别与文案；矩阵是纯函数，不依赖真实核心与端口。
 
-### P3-1 Token 格式与错误定位
+### P3-1 Token 格式与错误定位（已完成）
 
-- 现状：解密失败只报"口令可能不正确"，粘错、截断与口令错误无法区分；`openssl enc -pbkdf2` 的迭代数取默认值。
-- 方案：密文外带格式版本与明文摘要，失败时分因提示；显式指定迭代数；为 `ENC`/Base64 兼容设移除时间点。
+- 现状（改造前）：解密失败只报"口令可能不正确"，粘错、截断与口令错误无法区分；`openssl enc -pbkdf2` 的迭代数取默认值。
+- 方案：新 Token 前缀 `ENC3`，头部（base64 JSON）带格式版本、算法、显式 PBKDF2 迭代数与明文 SHA-256 摘要；解码先验密文结构（`Salted__` 魔数 + 16 字节块对齐）再解密，最后比对摘要，失败归因为 `format` / `corrupt` / `passphrase` / `no-pass` / `legacy-expired` 并分别提示。旧版 `ENC`（口令内嵌）与裸 Base64/明文设移除时间点。详见 2.10。
+- 验收：`tests/test_relay_scope.sh` 覆盖 5 类归因、ENC3 往返、截断、摘要不匹配与截止日期判定；`ENC2` 与旧 `ENC` 在截止日期前仍可导入。
 
 ## 5. 落地顺序与分批
 
@@ -156,7 +181,7 @@
 | 2 | P1-2 生成路径测试 | `tests/test_relay_chain.sh`、CI 列表 | 本地 + CI | 已完成（自检路径） |
 | 3 | P0-2 凭据作用域化 | 落地侧 inbound 多用户、Token 增加 `token_id`、`relay_tokens.json` 台账与 `[9]` 撤销 | `tests/test_relay_scope.sh`、版本一致性断言 | 已完成（v25 / v127） |
 | 4 | P1-1 多跳枚举 | `_landing_config` 参数化配置来源 | 双来源枚举 + 生成 Token 的 dry-run | 已完成（v29 / v131） |
-| 5 | P2/P3 技术债 | 渲染器、TLS 策略、UDP 矩阵、Token 格式 | 各自独立测试 | 待排期 |
+| 5 | P2/P3 技术债 | 渲染器、TLS 策略、UDP 矩阵、Token 格式 | 各自独立测试 | 部分完成：P2-3、P3-1（v30 / v132）；P2-1、P2-2 待排期 |
 
 ## 6. 已评估但不采用的替代架构
 
@@ -175,3 +200,4 @@
 - `tests/test_runtime_transactions.sh` 与 `tests/test_caddy_deploy_transaction.sh` 当前不在 CI 列表中，其覆盖的写入路径在 CI 上不构成门禁。
 - 撤销链路与删除链路是两机两步：中转侧删除只清 `relay.json`、`relay_links.json` 与本地证书，落地侧用户需在落地机 `[9]` 撤销；脚本不会（也无法）跨机通知。
 - 多跳枚举只解决"本机既是中转又是落地"的两跳场景：A → B → C 里 B 段入口由本机 `relay.json` 提供，三跳及以上仍需第 5 节的声明式拓扑。
+- ENC3 的往返与分因逻辑在 Linux CI 上实跑；本机（Windows + Git Bash）因原生 openssl 读不到 fd 3，加解密用例按 `uname -s` 跳过，只跑结构与归因分支。旧格式截止日期是脚本内常量，到期后不会自动回退，必须重新生成 Token。
