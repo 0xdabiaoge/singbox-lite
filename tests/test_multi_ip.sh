@@ -153,6 +153,39 @@ check "_local_public_addrs 缺失时回退探测结果" \
     "$(printf '%s\n' 198.51.100.7 2001:db8::10 203.0.113.10)" \
     "$( ( unset -f _local_public_addrs; server_ip="198.51.100.7"; _camouflage_local_ips ) )"
 
+echo "== 中转面板地址选择与主面板一致 =="
+sed -n '/^# --- 中转连接地址选择 ---$/,/^# --- 中转连接地址选择结束 ---$/p' "$ROOT/advanced_relay.sh" > "$WORK/relay-conn.sh"
+[ -s "$WORK/relay-conn.sh" ] || { echo "抽取中转连接地址块失败" >&2; exit 1; }
+# shellcheck disable=SC1090
+. "$WORK/relay-conn.sh"
+load_relay_fn() { # 地址校验函数在块外，按函数名抽取真实实现
+    local name="$1" code
+    code=$(awk -v name="$name" '$0 == name "() {" {p=1} p {print} p && /^}/ {exit}' "$ROOT/advanced_relay.sh")
+    [ -n "$code" ] || { echo "抽取 $name 失败" >&2; exit 1; }
+    eval "$code"
+}
+for fn in _valid_port _valid_ipv4_literal _ipv6_side_count _valid_ipv6_literal _valid_hostname _valid_server_address; do
+    load_relay_fn "$fn"
+done
+# 与主面板用例共用同一份替身，避免中转块访问外网。
+_relay_conn_ipv4() { printf '%s' "${STUB_V4:-}"; }
+_relay_conn_ipv6() { printf '%s' "${STUB_V6:-}"; }
+
+STUB_V4="203.0.113.10"; STUB_V6="2001:db8::10"
+check "中转块枚举本机地址与主面板一致" "$(_local_global_addrs)" "$(_relay_local_global_addrs)"
+relay_menu=$(printf '' | _relay_choose_connect_addr 203.0.113.10 2>&1 >/dev/null)
+check "中转菜单按 IPv4 到 IPv6 连续编号" "ok" "$(has "$relay_menu" '  4) IPv6  2001:db8::13')"
+check "中转菜单标注当前节点使用地址" "ok" "$(has "$relay_menu" '  1) IPv4  203.0.113.10（当前节点使用）')"
+check "中转菜单最后一项手动输入" "ok" "$(has "$relay_menu" '  5) 手动输入 IP 或域名')"
+check "中转回车默认当前节点地址" "203.0.113.10" "$(printf '\n' | _relay_choose_connect_addr 203.0.113.10 2>/dev/null)"
+check "中转选择第二个 IPv4" "203.0.113.11" "$(printf '2\n' | _relay_choose_connect_addr 203.0.113.10 2>/dev/null)"
+check "中转选择第二个 IPv6" "2001:db8::13" "$(printf '4\n' | _relay_choose_connect_addr 203.0.113.10 2>/dev/null)"
+check "中转手动输入域名" "vpn.example.org" "$(printf '5\nvpn.example.org\n' | _relay_choose_connect_addr 203.0.113.10 2>/dev/null)"
+check "中转编号无效回落默认" "203.0.113.10" "$(printf '99\n' | _relay_choose_connect_addr 203.0.113.10 2>/dev/null)"
+check "已是域名的地址直接沿用" "keep.example.org" "$(_relay_choose_connect_addr keep.example.org 2>/dev/null)"
+check "NODE_CONNECT_ADDR 对中转块同样生效" "my.domain" \
+    "$(NODE_CONNECT_ADDR=my.domain _relay_choose_connect_addr 2>/dev/null)"
+
 echo "== 脚本装配 =="
 check "新函数已加入 export -f" "4" \
     "$(grep '^export -f ' "$ROOT/singbox.sh" | grep -oE '_local_addr_ipv4_usable|_local_addr_ipv6_usable|_local_global_addrs|_local_public_addrs' | sort -u | wc -l | tr -d ' ')"
