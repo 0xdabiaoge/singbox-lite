@@ -1094,7 +1094,7 @@ _relay_txn_snapshot() {
         _txn_snapshot_file "$dir" links "${RELAY_AUX_DIR}/relay_links.json" &&
         _txn_snapshot_file "$dir" refs "${RELAY_TOKEN_REF_FILE:-${RELAY_AUX_DIR}/relay_token_refs.json}" &&
         _txn_snapshot_file "$dir" clash "$RELAY_CLASH_YAML" || return 1
-    tags=$(jq -r '.inbounds[]? | .tag // empty | select(test("^(vless-reality|hysteria2|tuic|anytls|shadowsocks)-in-[0-9]+$"))' "$RELAY_CONFIG_FILE") || return 1
+    tags=$(jq -r '.inbounds[]? | .tag // empty | select(test("^(clone-[a-z0-9-]+|vless-reality|hysteria2|tuic|anytls|shadowsocks)-in-[0-9]+$"))' "$RELAY_CONFIG_FILE") || return 1
     while IFS= read -r tag; do
         [ -n "$tag" ] || continue
         for suffix in pem key; do
@@ -2804,8 +2804,11 @@ _landing_config() {
 
 # 清理由尚未提交的中转创建流程产生的精确资产，不触碰其他模块证书或 PF。
 _cleanup_pending_relay_assets() {
-    local inbound_tag="$1" listen_port="$2" port_range="$3" cert_path="$4" key_path="$5"
-    rm -f -- "$cert_path" "$key_path"
+    local inbound_tag="$1" listen_port="$2" port_range="$3" cert_path="${4:-}" key_path="${5:-}"
+    # 克隆入口不生成证书，路径为空时不能把空串交给 rm。
+    [ -n "$cert_path" ] && rm -f -- "$cert_path"
+    [ -n "$key_path" ] && rm -f -- "$key_path"
+    return 0
 }
 
 # --- TLS 材料策略 ---
@@ -3279,10 +3282,10 @@ _relay_udp_matrix_print() { # 入口协议 落地协议
 }
 # --- UDP 兼容矩阵结束 ---
 
-# --- 复用已有入站 ---
-# 中转入口不一定非得由本模块新建：主面板已有节点同样可以作为入口，两跳之间仍是
-# 「本机 inbound + 一条 route 规则 + 落地 outbound」。区别只在归属：复用链路的删除
-# 与清空只能动路由记录，不能碰主节点的 inbound、证书或 clash.yaml。
+# --- 克隆已有入站 ---
+# 克隆入口把主面板节点的配置整份复制到新端口：协议、凭据、TLS/Reality 与传输都沿用，
+# 只换 tag、监听端口与名称。原节点不产生任何改动，因此被克隆节点即使已被路由占用或绑了
+# WARP 也照样能用；克隆件写在 relay.json 里，删除与清空只收拾它自己的 inbound 与证书。
 
 _relay_inbound_used_by_route() { # tag
     local tag="${1:-}" file
@@ -3307,12 +3310,11 @@ _relay_inbound_loopback() { # inbound JSON
 }
 
 # 输出一行一个候选：tag<TAB>type<TAB>port<TAB>name<TAB>link<TAB>variant
-# 只列「客户端能直连、且当前没有任何路由占用」的主配置节点。
+# 只列「客户端能直连、且能整份复制」的主配置节点：克隆件是独立 inbound，原节点被路由
+# 占用或绑了 WARP 都不影响复制，因此这里不再排除这两种情况。
 _relay_reusable_inbounds() {
     local main_meta="${MAIN_METADATA_FILE:-${SINGBOX_DIR}/metadata.json}"
-    local argo_meta="${ARGO_METADATA_FILE:-${SINGBOX_DIR}/argo_metadata.json}"
     local links="${RELAY_AUX_DIR}/relay_links.json"
-    local warp_nodes="${WARP_NODES_FILE:-}"
     [ -s "$MAIN_CONFIG_FILE" ] || return 0
     jq -c '.inbounds[]? | select(((.tag // "") != "") and ((.tag // "") != "direct"))' \
         "$MAIN_CONFIG_FILE" 2>/dev/null | while IFS= read -r inbound; do
@@ -3324,8 +3326,10 @@ _relay_reusable_inbounds() {
         _valid_port "$port" || continue
         case "$tag" in
             pf-in-*|relay-out-*|direct) continue ;;
+            # Argo 节点靠隧道进来，克隆件没有对应隧道，客户端连不上。
+            argo-*) continue ;;
         esac
-        # 同一 tag 已由中转模块自建、或已被某条链路引用过，不再重复复用。
+        # 本模块自建的入口与已建链路的 tag 不再作为模板，避免复制出链路套链路。
         if [ -s "$RELAY_CONFIG_FILE" ] &&
             jq -e --arg t "$tag" '[.inbounds[]? | select(.tag == $t)] | length > 0' "$RELAY_CONFIG_FILE" >/dev/null 2>&1; then
             continue
@@ -3333,26 +3337,15 @@ _relay_reusable_inbounds() {
         if [ -s "$links" ] && jq -e --arg t "$tag" 'has($t)' "$links" >/dev/null 2>&1; then
             continue
         fi
-        _relay_inbound_used_by_route "$tag" && continue
-        if [ -n "$warp_nodes" ] && [ -s "$warp_nodes" ] && _warp_inbound_bound_to_warp "$tag"; then
-            continue
-        fi
-        # Argo 节点固定监听回环，客户端经隧道进来，必须允许；普通节点监听回环则连不上。
+        # 监听回环的节点由反代或隧道送进来，复制到公网端口后没有那一层，客户端连不上。
+        _relay_inbound_loopback "$inbound" && continue
         # 字段逐个取值：@tsv 的连续制表符会被 read 当成空白合并，空字段会串位。
-        case "$tag" in
-            argo-*)
-                link=$(jq -r --arg t "$tag" '.[$t].share_link // ""' "$argo_meta" 2>/dev/null)
-                name=$(jq -r --arg t "$tag" '.[$t].name // ""' "$argo_meta" 2>/dev/null)
-                variant="argo"
-                ;;
-            *)
-                _relay_inbound_loopback "$inbound" && continue
-                link=$(jq -r --arg t "$tag" '.[$t].share_link // ""' "$main_meta" 2>/dev/null)
-                name=$(jq -r --arg t "$tag" '.[$t].name // ""' "$main_meta" 2>/dev/null)
-                variant=$(jq -r --arg t "$tag" '.[$t].variant // ""' "$main_meta" 2>/dev/null)
-                ;;
-        esac
+        link=$(jq -r --arg t "$tag" '.[$t].share_link // ""' "$main_meta" 2>/dev/null)
+        name=$(jq -r --arg t "$tag" '.[$t].name // ""' "$main_meta" 2>/dev/null)
+        variant=$(jq -r --arg t "$tag" '.[$t].variant // ""' "$main_meta" 2>/dev/null)
         [ -n "$link" ] || continue
+        # vmess 链接是整段 base64，端口不在可定位的明文位置上，克隆后拿不到可用链接。
+        case "$link" in vmess://*) continue ;; esac
         [ -n "$name" ] || name="$tag"
         [ -n "$variant" ] || variant="$type"
         printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$tag" "$type" "$port" "$name" "$link" "$variant"
@@ -3364,12 +3357,12 @@ _relay_pick_reusable_inbound() { # -> 一行候选 TSV；取消返回 1
     local rows i tag type port name link variant choice
     rows=$(_relay_reusable_inbounds)
     if [ -z "$rows" ]; then
-        _warn "没有可作为入口的已有节点：需要未被中转/WARP 占用、非回环监听、且带分享链接的主配置节点。"
+        _warn "没有可克隆的已有节点：需要非回环监听、带可改写分享链接、且不是本模块自建入口的主配置节点。"
         return 1
     fi
     i=0
     {
-        echo -e "\n  ${CYAN}【选择已有节点作为中转入口】${NC}"
+        echo -e "\n  ${CYAN}【选择要克隆的节点】${NC}"
         while IFS=$'\t' read -r tag type port name link variant; do
             [ -n "$tag" ] || continue
             i=$((i + 1))
@@ -3399,7 +3392,7 @@ _relay_link_inbound_owned() { # 入口 tag -> 0 表示入口由中转模块自�
     owned=$(jq -r --arg t "$tag" 'if has($t) and (.[$t].inbound_owned == false) then "false" else "true" end' "$links" 2>/dev/null)
     [ "$owned" != "false" ]
 }
-# --- 复用已有入站结束 ---
+# --- 克隆已有入站结束 ---
 
 # 新建中转入口的交互与材料生成：协议、连接地址、端口、SNI、混淆/跳跃、证书。
 # 结果打包成一份信封交回 _finalize_relay_setup，写入与回滚仍只有一份实现。
@@ -3623,6 +3616,127 @@ _relay_prompt_new_entry() {
           inbound:$inb, proxy:$px}'
 }
 
+# 分享链接里只有端口与名称随克隆变化；host 可能是域名、IPv4 或 [IPv6]。
+# vmess 是整段 base64，端口不在可定位的明文位置上，直接拒绝。
+_relay_rewrite_share_link() { # 链接 新端口 新名称
+    local link="${1:-}" port="${2:-}" name="${3:-}" encoded=""
+    [ -n "$link" ] && _valid_port "$port" || return 1
+    case "$link" in vmess://*) return 1 ;; esac
+    if [[ "$link" =~ ^([^:]+://[^@]*@(\[[0-9A-Fa-f:]+\]|[^:/?#]+)):[0-9]+(.*)$ ]]; then
+        link="${BASH_REMATCH[1]}:${port}${BASH_REMATCH[3]}"
+    else
+        return 1
+    fi
+    encoded=$(_url_encode "$name")
+    # 名称放在链接末尾的 fragment 里，客户端用它做显示名。
+    if [[ "$link" == *"#"* ]]; then
+        link="${link%%#*}#${encoded}"
+    else
+        link="${link}#${encoded}"
+    fi
+    printf '%s\n' "$link"
+}
+
+# 从主 Clash 配置复制该节点的 proxy 条目：名称与端口换成克隆件的，其余字段原样沿用。
+_relay_clone_clash_proxy() { # 原节点名 新端口 新名称
+    local src_name="${1:-}" port="${2:-}" new_name="${3:-}"
+    [ -n "$src_name" ] && _valid_port "$port" || return 1
+    [ -f "$RELAY_CLASH_YAML" ] && [ -x "$YQ_BINARY" ] || return 1
+    export SRC_PROXY_NAME="$src_name"
+    "$YQ_BINARY" eval -o=json '.proxies[]? | select(.name == strenv(SRC_PROXY_NAME))' "$RELAY_CLASH_YAML" 2>/dev/null |
+        jq -c --arg n "$new_name" --argjson p "$port" \
+            'if type == "object" then .name = $n | .port = $p else empty end' 2>/dev/null |
+        head -n 1
+}
+
+# 克隆已有节点作为中转入口：协议、凭据、TLS/Reality 与传输整体沿用，只换 tag、监听端口与名称。
+# 与被克隆节点完全解耦：原 inbound、路由与 WARP 绑定都不动，删除本链路也不会波及它。
+_relay_clone_entry() { # $1=落地协议标签
+    local dest_label="${1:-relay}"
+    local picked tag type port name link variant
+    local listen_network="tcp" new_port="" node_name="" default_name=""
+    local inbound_tag="" new_inbound="" new_link="" proxy_json="" src_inbound=""
+
+    picked=$(_relay_pick_reusable_inbound) || return 1
+    IFS=$'\t' read -r tag type port name link variant <<< "$picked"
+    [ -n "$tag" ] && _valid_port "$port" || return 1
+
+    # 派生对象要在原 inbound 基础上改 tag 与端口，所以必须拿到它本身而不是元数据摘要。
+    src_inbound=$(jq -c --arg t "$tag" '.inbounds[]? | select(.tag == $t)' "$MAIN_CONFIG_FILE" 2>/dev/null | head -n 1)
+    if [ -z "$src_inbound" ]; then
+        _error "主配置中已找不到节点 ${tag}"
+        return 1
+    fi
+
+    _relay_udp_matrix_print "$type" "$dest_label"
+
+    case "$type" in hysteria2|tuic) listen_network="udp" ;; esac
+    while true; do
+        read -r -p "  请输入新入口监听端口 (回车随机): " new_port || return 1
+        [[ -z "$new_port" ]] && new_port=$(( $(od -An -tu2 -N2 /dev/urandom | tr -d ' ') % 40001 + 10000 ))
+        if ! _valid_port "$new_port"; then
+            _error "端口必须是 1-65535 之间的整数"
+            continue
+        fi
+        if [ "$new_port" = "$port" ]; then
+            _error "端口 ${new_port} 正是原节点 ${name} 的监听端口，请换一个"
+            continue
+        fi
+        if _network_port_conflict "$new_port" "$listen_network"; then
+            _error "${listen_network^^} 端口 ${new_port} 已被系统或已有配置占用，请重新输入！"
+            continue
+        fi
+        if [ "$listen_network" = "udp" ]; then
+            local hop_conflict
+            hop_conflict=$(_pf_find_hy2_hop_conflict "$new_port")
+            if [ -n "$hop_conflict" ]; then
+                local c_tag c_name c_range c_mode
+                IFS=$'\t' read -r c_tag c_name c_range c_mode <<< "$hop_conflict"
+                _error "UDP 端口 ${new_port} 落在已有 HY2 跳跃范围 ${c_range} 内（${c_name}），请换端口"
+                continue
+            fi
+        fi
+        break
+    done
+
+    default_name="${name}-Relay"
+    while true; do
+        read -r -p "  请输入链路节点名称 (回车: ${default_name}): " node_name || return 1
+        node_name="${node_name:-$default_name}"
+        if [ -s "$RELAY_CLASH_YAML" ] && [ -x "$YQ_BINARY" ]; then
+            export PROXY_NAME="$node_name"
+            if "$YQ_BINARY" eval -e '.proxies[] | select(.name == strenv(PROXY_NAME))' "$RELAY_CLASH_YAML" >/dev/null 2>&1; then
+                _error "节点名称已存在，请使用唯一名称: $node_name"
+                continue
+            fi
+        fi
+        break
+    done
+
+    # tag 加 clone 前缀：清空/删除时靠它与本模块自建入口一起识别，同时不与主配置节点混淆。
+    inbound_tag="clone-${type}-in-${new_port}"
+    new_inbound=$(printf '%s' "$src_inbound" | jq -c --arg t "$inbound_tag" --argjson p "$new_port" \
+        '.tag = $t | .listen_port = $p') || return 1
+    new_link=$(_relay_rewrite_share_link "$link" "$new_port" "$node_name") || new_link=""
+    if [ -z "$new_link" ]; then
+        _error "无法按新端口重写分享链接，已取消"
+        _warn "vmess 等整段编码的链接无法改写，请改用新建中转入口。"
+        return 1
+    fi
+
+    proxy_json=$(_relay_clone_clash_proxy "$name" "$new_port" "$node_name") || proxy_json=""
+    if [ -z "$proxy_json" ]; then
+        _warn "主 Clash 配置里没有该节点的条目，本次只输出分享链接，不写入中转 Clash 节点。"
+    fi
+
+    jq -n --arg it "$inbound_tag" --arg rt "$type" --argjson lp "$new_port" \
+        --arg nn "$node_name" --arg lk "$new_link" --arg cs "$tag" \
+        --argjson inb "$new_inbound" --argjson px "${proxy_json:-null}" \
+        '{inbound_tag:$it, relay_type:$rt, listen_port:$lp, node_name:$nn, link:$lk,
+          cert_path:"", key_path:"", port_range:"", hop_start:"", hop_end:"", clone_source:$cs,
+          inbound:$inb, proxy:$px}'
+}
+
 # --- 通用：完成中转配置 (Inbound + Outbound写入) ---
 # 参数: $1=落地 outbound JSON, $2=落地元信息 JSON（token_id/token_scope/landing_inbound，可省略）
 _finalize_relay_setup() {
@@ -3667,69 +3781,57 @@ _finalize_relay_setup() {
     fi
     
     # --- 选择入口来源 ---
-    # 入口可以新建，也可以直接复用主面板已有节点：后者不新增 inbound，只补一条路由。
-    local entry_mode="new" entry_choice="" picked="" entry_type="" entry_variant=""
+    # 克隆：把原节点的配置复制到新端口，原节点完全不动；新建：从零渲染一份入口。
+    local entry_mode="clone" entry_choice="" entry_type="" entry_variant=""
     local inbound_tag="" outbound_tag="" inbound_json="" link="" proxy_json=""
     local relay_type="" listen_network="tcp" listen_port=""
     local node_name="" cert_path="" key_path="" port_range="" hop_start="" hop_end=""
-    local inbound_owned="true" entry_source="relay" entry_reused="false" entry_json=""
+    local inbound_owned="true" entry_source="relay" entry_reused="false" entry_json="" clone_source=""
     while true; do
         echo -e "\n  ${CYAN}【中转入口来源】${NC}"
-        echo -e "    ${GREEN}[1]${NC} 新建中转入口节点"
-        echo -e "    ${GREEN}[2]${NC} 复用主面板已有节点作为入口"
+        echo -e "    ${GREEN}[1]${NC} 克隆主面板已有节点作为入口 ${YELLOW}(默认，原节点不受影响)${NC}"
+        echo -e "    ${GREEN}[2]${NC} 新建中转入口节点"
         echo -e "    ${YELLOW}[0]${NC} 取消返回"
-        read -r -p "  请选择 [0-2]: " entry_choice || return 1
+        read -r -p "  请选择 [0-2] (回车默认: 1): " entry_choice || return 1
         entry_choice=$(printf '%s' "$entry_choice" | tr -d '[:space:]')
         case "$entry_choice" in
-            ""|1) entry_mode="new"; break ;;
-            2)
-                picked=$(_relay_pick_reusable_inbound) || continue
-                IFS=$'\t' read -r inbound_tag entry_type listen_port node_name link entry_variant <<< "$picked"
-                entry_mode="reuse"
-                break
-                ;;
+            ""|1) entry_mode="clone" ;;
+            2) entry_mode="new" ;;
             0) return 1 ;;
-            *) _error "无效选项" ;;
+            *) _error "无效选项"; continue ;;
         esac
-    done
 
-    if [ "$entry_mode" = "new" ]; then
-        entry_json=$(_relay_prompt_new_entry "$dest_label") || return 1
-        inbound_tag=$(printf '%s' "$entry_json" | jq -r '.inbound_tag')
-        relay_type=$(printf '%s' "$entry_json" | jq -r '.relay_type')
-        listen_port=$(printf '%s' "$entry_json" | jq -r '.listen_port')
-        node_name=$(printf '%s' "$entry_json" | jq -r '.node_name')
-        link=$(printf '%s' "$entry_json" | jq -r '.link')
-        cert_path=$(printf '%s' "$entry_json" | jq -r '.cert_path')
-        key_path=$(printf '%s' "$entry_json" | jq -r '.key_path')
-        port_range=$(printf '%s' "$entry_json" | jq -r '.port_range')
-        hop_start=$(printf '%s' "$entry_json" | jq -r '.hop_start')
-        hop_end=$(printf '%s' "$entry_json" | jq -r '.hop_end')
-        inbound_json=$(printf '%s' "$entry_json" | jq -c '.inbound')
-        proxy_json=$(printf '%s' "$entry_json" | jq -c '.proxy')
-        [[ "$relay_type" == "hysteria2" || "$relay_type" == "tuic" ]] && listen_network="udp"
-        inbound_owned="true"; entry_source="relay"; entry_reused="false"
-    else
-        relay_type="${entry_variant:-$entry_type}"
-        # UDP 兼容矩阵按节点的真实传输判定，variant 只用于展示与记录。
-        _relay_udp_matrix_print "$entry_type" "$dest_label"
-        inbound_owned="false"; entry_source="main"; entry_reused="true"
-        _info "已选择复用入口 ${node_name}（${inbound_tag}，监听 ${listen_port}）。"
-        _info "该入口的协议、凭据与分享链接沿用主面板节点；修改端口/名称/地址请到主面板 [5]。"
-        if ! jq -e --arg t "$inbound_tag" '.inbounds[]? | select(.tag == $t)' "$MAIN_CONFIG_FILE" >/dev/null 2>&1; then
-            _error "主配置中已找不到入口节点 ${inbound_tag}，请重新选择。"
-            return 1
+        # 两条路径都产出同一份信封：入口 inbound、分享链接与 Clash 节点，写入与回滚仍只有一份实现。
+        if [ "$entry_mode" = "clone" ]; then
+            entry_json=$(_relay_clone_entry "$dest_label")
+            if [ -n "$entry_json" ]; then
+                entry_source="clone"
+                break
+            fi
+            # 没有可克隆的节点或用户取消：回到来源菜单，让用户自己改选新建。
+            _warn "本次未克隆，请重新选择入口来源。"
+        else
+            entry_json=$(_relay_prompt_new_entry "$dest_label") || return 1
+            entry_source="relay"
+            break
         fi
-        if _relay_inbound_used_by_route "$inbound_tag"; then
-            _error "入口节点 ${inbound_tag} 已被某条路由占用，不能重复复用。"
-            return 1
-        fi
-        if [ -n "${WARP_NODES_FILE:-}" ] && [ -s "${WARP_NODES_FILE}" ] &&
-            _warp_inbound_bound_to_warp "$inbound_tag"; then
-            _error "入口节点 ${inbound_tag} 已绑定 WARP 出口，不能作为中转入口。"
-            return 1
-        fi
-    fi
+    done
+    inbound_tag=$(printf '%s' "$entry_json" | jq -r '.inbound_tag')
+    relay_type=$(printf '%s' "$entry_json" | jq -r '.relay_type')
+    listen_port=$(printf '%s' "$entry_json" | jq -r '.listen_port')
+    node_name=$(printf '%s' "$entry_json" | jq -r '.node_name')
+    link=$(printf '%s' "$entry_json" | jq -r '.link')
+    cert_path=$(printf '%s' "$entry_json" | jq -r '.cert_path')
+    key_path=$(printf '%s' "$entry_json" | jq -r '.key_path')
+    port_range=$(printf '%s' "$entry_json" | jq -r '.port_range')
+    hop_start=$(printf '%s' "$entry_json" | jq -r '.hop_start')
+    hop_end=$(printf '%s' "$entry_json" | jq -r '.hop_end')
+    inbound_json=$(printf '%s' "$entry_json" | jq -c '.inbound')
+    proxy_json=$(printf '%s' "$entry_json" | jq -c '.proxy')
+    [[ "$relay_type" == "hysteria2" || "$relay_type" == "tuic" ]] && listen_network="udp"
+    clone_source=$(printf '%s' "$entry_json" | jq -r '.clone_source // ""')
+    # 克隆件的 inbound 写进 relay.json，与本模块自建的入口同属一份配置，删链路时一起收拾。
+    inbound_owned="true"; entry_reused="false"
 
     outbound_tag="relay-out-${listen_port}"
     if jq -e --arg tag "$outbound_tag" '.outbounds[]? | select(.tag == $tag)' "$RELAY_CONFIG_FILE" >/dev/null 2>&1; then
@@ -3756,14 +3858,21 @@ _finalize_relay_setup() {
         return 1
     fi
 
-    # 复用入口沿用已有监听，端口本就属于该节点，不能按「新监听」再查一次冲突。
-    if [ "$entry_mode" = "new" ] && _network_port_conflict "$listen_port" "$listen_network"; then
+    # 入口都是新监听，提交前按当前系统状态再查一次，避免选择后被其他操作占用。
+    if _network_port_conflict "$listen_port" "$listen_network"; then
         _error "提交前发现 ${listen_network^^} 端口 ${listen_port} 已被占用"
         _txn_rollback "$txn_dir"
         _state_lock_release
         return 1
     fi
-    if [ "$inbound_owned" = "true" ]; then
+    if jq -e --arg tag "$inbound_tag" '.inbounds[]? | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null 2>&1; then
+        _error "中转入口 tag 已存在: $inbound_tag"
+        _txn_rollback "$txn_dir"
+        _state_lock_release
+        return 1
+    fi
+    # 克隆件在主 Clash 里没有对应条目时不写中转 Clash 节点，名称唯一性也就不必校验。
+    if [ "$proxy_json" != "null" ]; then
         export PROXY_NAME="$node_name"
         if "$YQ_BINARY" eval -e '.proxies[] | select(.name == strenv(PROXY_NAME))' "$RELAY_CLASH_YAML" >/dev/null 2>&1; then
             _error "提交前发现 Clash 节点名称已存在: $node_name"
@@ -3771,34 +3880,9 @@ _finalize_relay_setup() {
             _state_lock_release
             return 1
         fi
-
-        if jq -e --arg tag "$inbound_tag" '.inbounds[]? | select(.tag == $tag)' "$CONFIG_FILE" >/dev/null 2>&1; then
-            _error "中转入口 tag 已存在: $inbound_tag"
-            _txn_rollback "$txn_dir"
-            _state_lock_release
-            return 1
-        fi
-    else
-        # 复用入口不新增 inbound，但提交前仍要确认节点可用，避免选择后被其他操作占用。
-        if ! jq -e --arg tag "$inbound_tag" '.inbounds[]? | select(.tag == $tag)' "$MAIN_CONFIG_FILE" >/dev/null 2>&1; then
-            _error "提交前发现主配置已无入口节点: $inbound_tag"
-            _txn_rollback "$txn_dir"
-            _state_lock_release
-            return 1
-        fi
-        if _relay_inbound_used_by_route "$inbound_tag"; then
-            _error "提交前发现入口节点已被其他路由占用: $inbound_tag"
-            _txn_rollback "$txn_dir"
-            _state_lock_release
-            return 1
-        fi
     fi
 
-    if [ "$inbound_owned" = "true" ]; then
-        combined_filter=".inbounds = (.inbounds // []) + [$inbound_json] | .outbounds = [$outbound_json] + (.outbounds // []) | .route = (.route // {\"rules\":[]}) | .route.rules = (.route.rules // []) + [$rule_json]"
-    else
-        combined_filter=".outbounds = [$outbound_json] + (.outbounds // []) | .route = (.route // {\"rules\":[]}) | .route.rules = (.route.rules // []) + [$rule_json]"
-    fi
+    combined_filter=".inbounds = (.inbounds // []) + [$inbound_json] | .outbounds = [$outbound_json] + (.outbounds // []) | .route = (.route // {\"rules\":[]}) | .route.rules = (.route.rules // []) + [$rule_json]"
     if ! _atomic_modify_json "$CONFIG_FILE" "$combined_filter"; then
         _txn_rollback "$txn_dir"
         _state_lock_release
@@ -3810,13 +3894,14 @@ _finalize_relay_setup() {
         --argjson listen_port "$listen_port" --arg hop "${port_range:-}" --arg token_id "${token_id:-}" \
         --arg token_scope "${token_scope:-}" --arg landing_inbound "${landing_inbound:-}" \
         --argjson inbound_owned "$inbound_owned" --arg entry_source "$entry_source" \
-        --argjson entry_reused "$entry_reused" --arg entry_tag "$inbound_tag" \
+        --argjson entry_reused "$entry_reused" --arg entry_tag "$inbound_tag" --arg source_tag "$clone_source" \
         '{link:$link,created_at:$created,relay_type:$relay_type,landing_type:$landing_type,landing_addr:$landing_addr,node_name:$node_name,listen_port:$listen_port,
           inbound_owned:$inbound_owned,entry_source:$entry_source,entry_reused:$entry_reused,entry_tag:$entry_tag}
          | if $hop != "" then .port_hopping=$hop else . end
          | if $token_id != "" then .token_id=$token_id else . end
          | if $token_scope != "" then .token_scope=$token_scope else . end
-         | if $landing_inbound != "" then .landing_inbound=$landing_inbound else . end') || true
+         | if $landing_inbound != "" then .landing_inbound=$landing_inbound else . end
+         | if $source_tag != "" then .source_tag=$source_tag else . end') || true
     tmp=$(_make_same_dir_tmp "$LINKS_FILE") || true
     if [ -z "$metadata" ] || [ -z "$tmp" ] || ! jq --arg tag "$inbound_tag" --argjson meta "$metadata" '.[$tag] = $meta' "$LINKS_FILE" > "$tmp" \
         || ! chmod 600 "$tmp" || ! mv -f "$tmp" "$LINKS_FILE"; then
@@ -3827,7 +3912,7 @@ _finalize_relay_setup() {
         _state_lock_release
         return 1
     fi
-    if [ "$inbound_owned" = "true" ] && ! _add_node_to_relay_yaml "$proxy_json"; then
+    if [ "$proxy_json" != "null" ] && ! _add_node_to_relay_yaml "$proxy_json"; then
         if _txn_rollback "$txn_dir"; then
             _error "中转客户端配置写入失败，已恢复原配置"
         fi
@@ -3882,19 +3967,18 @@ _finalize_relay_setup() {
     echo -e "${YELLOW}═══════════════════ 配置成功 ═══════════════════${NC}"
     _success "中转配置已生效！"
     echo -e "  节点名称: ${GREEN}$node_name${NC}"
-    if [ "$inbound_owned" = "true" ]; then
-        echo -e "  入口来源: ${CYAN}本模块新建${NC}"
-    else
-        echo -e "  入口来源: ${CYAN}复用主配置节点 ${inbound_tag}${NC}"
-    fi
+    case "$entry_source" in
+        clone) echo -e "  入口来源: ${CYAN}克隆主面板节点 ${clone_source}${NC}" ;;
+        *) echo -e "  入口来源: ${CYAN}本模块新建${NC}" ;;
+    esac
     echo -e "  中转协议: ${CYAN}$relay_type${NC}"
     echo -e "  落地协议: ${CYAN}$dest_label${NC}"
     echo -e "  落地地址: ${CYAN}${dest_addr}:${dest_port}${NC}"
     echo -e "  本地监听: ${CYAN}$listen_port${NC}"
     echo -e "分享链接:"
     echo -e "${CYAN}$link${NC}"
-    if [ "$inbound_owned" != "true" ]; then
-        _info "删除该链路只移除路由记录，主面板节点 ${inbound_tag} 与其分享链接保持不变。"
+    if [ "$entry_source" = "clone" ]; then
+        _info "克隆件与原节点互不影响：原节点 ${clone_source} 的端口、凭据与路由均未改动。"
     fi
     return 0
 }
@@ -4126,10 +4210,15 @@ _view_relays() {
                     node_name=$(echo "$metadata" | jq -r '.node_name // "未知节点"')
                     relay_type=$(echo "$metadata" | jq -r '.relay_type // "--"')
                     token_id=$(echo "$metadata" | jq -r '.token_id // ""')
-                    # 复用入口删链路时不会动主节点，列表里必须标出来，避免误以为节点会被一起删。
-                    if [ "$(echo "$metadata" | jq -r 'if .inbound_owned == false then "reuse" else "own" end')" = "reuse" ]; then
-                        entry_source="复用主配置节点（删除链路不会删除该节点）"
-                    fi
+                    # 克隆与历史复用入口删链路时都不会动主节点，列表里必须标出来。
+                    case "$(echo "$metadata" | jq -r 'if .inbound_owned == false then "reuse" elif (.entry_source // "") == "clone" then "clone" else "own" end')" in
+                        reuse)
+                            entry_source="复用主配置节点（删除链路不会删除该节点）"
+                            ;;
+                        clone)
+                            entry_source="克隆自 $(echo "$metadata" | jq -r '.source_tag // "主面板节点"')（原节点不受影响）"
+                            ;;
+                    esac
                 else
                     link="$metadata"
                 fi
@@ -4204,7 +4293,7 @@ _clear_all_relays() {
     # 只认 relay.json 中由本模块创建的入口 tag：路由规则里可能引用主配置节点，
     # 把它一起收进来会导致清空中转时误删主节点证书。
     relay_tags=$(jq -c '[
-        (.inbounds[]? | select((.tag? // "") | test("^(vless-reality|hysteria2|tuic|anytls|shadowsocks)-in-[0-9]+$")) | .tag)
+        (.inbounds[]? | select((.tag? // "") | test("^(clone-[a-z0-9-]+|vless-reality|hysteria2|tuic|anytls|shadowsocks)-in-[0-9]+$")) | .tag)
     ] | unique' "$CONFIG_FILE" 2>/dev/null) || failed=true
 
     if [ "$failed" != "true" ]; then
@@ -5861,7 +5950,7 @@ _menu() {
         echo -e "${CYAN}"
         echo "  ╔═══════════════════════════════════════╗"
         echo "  ║       singbox-lite 进阶转发管理       ║"
-        echo "  ║                (v34)                  ║"
+        echo "  ║                (v35)                  ║"
         echo "  ╚═══════════════════════════════════════╝"
         echo -e "${NC}"
 

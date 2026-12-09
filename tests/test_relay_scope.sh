@@ -831,7 +831,8 @@ printf '{}\n' > "$RELAY_TOKEN_REF_FILE"
 
 for fn in _relay_inbound_used_by_route _relay_inbound_loopback _relay_reusable_inbounds \
           _relay_pick_reusable_inbound _relay_link_inbound_owned _relay_udp_matrix_print \
-          _relay_txn_snapshot _cleanup_pending_relay_assets \
+          _relay_rewrite_share_link _relay_clone_clash_proxy _relay_clone_entry \
+          _relay_txn_snapshot _cleanup_pending_relay_assets _remove_node_from_relay_yaml \
           _delete_relay _clear_all_relays; do
     load advanced_relay.sh "$fn"
 done
@@ -859,34 +860,35 @@ seed_reuse_fixture() {
 }
 
 seed_reuse_fixture
-check "可复用节点出现在候选里" "yes" \
+check "可克隆节点出现在候选里" "yes" \
     "$(_relay_reusable_inbounds | grep -q '^vless-in-8443' && echo yes || echo no)"
 check "候选带名称与分享链接" "复用入口" "$(_relay_reusable_inbounds | cut -f4)"
 check "候选记录真实协议类型" "vless" "$(_relay_reusable_inbounds | cut -f2)"
 
-# 回环监听的普通节点客户端连不上，直接排除。
+# 回环监听的普通节点由反代送进来，复制到公网端口后没有那一层，直接排除。
 jq --argjson n "$(jq -c '.inbounds[0] | .tag="vless-in-9443" | .listen="127.0.0.1" | .listen_port=9443' "$MAIN_CONFIG_FILE")" \
     '.inbounds += [$n]' "$MAIN_CONFIG_FILE" > "$WORK/t.json" && mv "$WORK/t.json" "$MAIN_CONFIG_FILE"
 check "回环监听节点被排除" "" "$(_relay_reusable_inbounds | awk -F'\t' '$1=="vless-in-9443"')"
 
-# Argo 节点固定监听回环，但客户端经隧道进来，必须允许复用。
+# Argo 节点靠隧道进来，克隆件没有对应隧道，客户端连不上。
 jq --argjson n '{"type":"vless","tag":"argo-vless-ws-8080","listen":"127.0.0.1","listen_port":8080,
     "users":[{"uuid":"22222222-3333-4444-5555-666666666666"}],"transport":{"type":"ws","path":"/argo"}}' \
     '.inbounds += [$n]' "$MAIN_CONFIG_FILE" > "$WORK/t.json" && mv "$WORK/t.json" "$MAIN_CONFIG_FILE"
 jq --arg l 'vless://22222222-3333-4444-5555-666666666666@argo.example.com:443?type=ws#argo' \
-    --arg n 'Argo 复用入口' \
+    --arg n 'Argo 节点' \
     '. + {"argo-vless-ws-8080":{share_link:$l, name:$n}}' "$ARGO_METADATA_FILE" > "$WORK/t.json" && mv "$WORK/t.json" "$ARGO_METADATA_FILE"
-check "Argo 回环节点允许复用" "yes" \
-    "$(_relay_reusable_inbounds | grep -q '^argo-vless-ws-8080' && echo yes || echo no)"
+check "Argo 节点被排除" "" "$(_relay_reusable_inbounds | awk -F'\t' '$1=="argo-vless-ws-8080"')"
 
-# 已被路由占用 / 已绑定 WARP / 已在中转配置里的节点都不能再当入口。
+# 克隆是复制配置，不动原节点：它被路由占用或绑了 WARP 都照样能当模板。
 seed_reuse_fixture
 jq '.route.rules += [{"inbound":"vless-in-8443","outbound":"direct"}]' "$MAIN_CONFIG_FILE" > "$WORK/t.json" && mv "$WORK/t.json" "$MAIN_CONFIG_FILE"
-check "被路由占用的节点被排除" "" "$(_relay_reusable_inbounds | awk -F'\t' '$1=="vless-in-8443"')"
+check "被路由占用的节点仍可克隆" "yes" \
+    "$(_relay_reusable_inbounds | grep -q '^vless-in-8443' && echo yes || echo no)"
 
 seed_reuse_fixture
 printf '%s\n' '["vless-in-8443"]' > "$WARP_NODES_FILE"
-check "已绑定 WARP 的节点被排除" "" "$(_relay_reusable_inbounds | awk -F'\t' '$1=="vless-in-8443"')"
+check "已绑定 WARP 的节点仍可克隆" "yes" \
+    "$(_relay_reusable_inbounds | grep -q '^vless-in-8443' && echo yes || echo no)"
 
 seed_reuse_fixture
 jq '.inbounds += [{"type":"vless","tag":"vless-in-8443","listen":"::","listen_port":8443}]' "$RELAY_CONFIG_FILE" > "$WORK/t.json" && mv "$WORK/t.json" "$RELAY_CONFIG_FILE"
@@ -896,7 +898,20 @@ seed_reuse_fixture
 printf '{}\n' > "$MAIN_METADATA_FILE"
 check "没有分享链接的节点被排除" "" "$(_relay_reusable_inbounds | awk -F'\t' '$1=="vless-in-8443"')"
 
-echo '== 复用链路的身份标记 =='
+seed_reuse_fixture
+jq --arg l 'vmess://eyJhZGQiOiIxOTIuMC4yLjEwIn0=' '.["vless-in-8443"].share_link = $l' "$MAIN_METADATA_FILE" > "$WORK/t.json" && mv "$WORK/t.json" "$MAIN_METADATA_FILE"
+check "整段编码的链接无法改写，节点被排除" "" "$(_relay_reusable_inbounds | awk -F'\t' '$1=="vless-in-8443"')"
+
+echo '== 分享链接按新端口改写 =='
+load advanced_relay.sh _relay_rewrite_share_link
+check "IPv4 链接换端口并重写名称" \
+    'vless://11111111-2222-3333-4444-555555555555@192.0.2.10:39001?encryption=none&security=reality&sni=www.example.com#new%20name' \
+    "$(_relay_rewrite_share_link 'vless://11111111-2222-3333-4444-555555555555@192.0.2.10:8443?encryption=none&security=reality&sni=www.example.com#old' 39001 'new name')"
+check "IPv6 链接换端口" "vless://uuid@[2001:db8::1]:39002?type=tcp#n" \
+    "$(_relay_rewrite_share_link 'vless://uuid@[2001:db8::1]:8443?type=tcp#x' 39002 'n')"
+check "整段编码的链接拒绝改写" "" "$(_relay_rewrite_share_link 'vmess://eyJhZGQiOiIxOTIuMC4yLjEwIn0=' 39003 'n')"
+
+echo '== 历史复用链路的身份标记 =='
 seed_reuse_fixture
 printf '{}\n' > "$RELAY_AUX_DIR/relay_links.json"
 check "历史链路缺字段按自建处理" "yes" \
@@ -908,35 +923,52 @@ printf '%s\n' '{"vless-in-8443":{"inbound_owned":false}}' > "$RELAY_AUX_DIR/rela
 check "复用记录标记为非自建" "no" \
     "$(_relay_link_inbound_owned "vless-in-8443" && echo yes || echo no)"
 
-echo '== 复用链路写入与清理 =='
+echo '== 克隆链路写入与清理 =='
 seed_reuse_fixture
 printf '{}\n' > "$RELAY_AUX_DIR/relay_links.json"
+YQ_BINARY=""
+_network_port_conflict() { return 1; }
 reuse_out='{"type":"vless","tag":"TEMP_TAG","server":"192.0.2.20","server_port":20000,"uuid":"33333333-4444-5555-6666-777777777777"}'
-printf '2\n1\n' | _finalize_relay_setup "$reuse_out" > "$WORK/reuse.log" 2>&1; rc=$?
-[ "$rc" -eq 0 ] || sed -n '1,30p' "$WORK/reuse.log" >&2
-check_rc "复用入口创建成功" 0 "$rc"
-check "不新增入口 inbound" "0" "$(jq '.inbounds | length' "$RELAY_CONFIG_FILE")"
-check "落地出口已写入" "relay-out-8443" "$(jq -r '.outbounds[0].tag' "$RELAY_CONFIG_FILE")"
-check "路由指向复用入口" "vless-in-8443" "$(jq -r '.route.rules[0].inbound' "$RELAY_CONFIG_FILE")"
-check "链路记录标记非自建" "false" "$(jq -r '."vless-in-8443".inbound_owned' "$RELAY_AUX_DIR/relay_links.json")"
-check "链路记录标记复用" "true" "$(jq -r '."vless-in-8443".entry_reused' "$RELAY_AUX_DIR/relay_links.json")"
-check "链路记录来源为主配置" "main" "$(jq -r '."vless-in-8443".entry_source' "$RELAY_AUX_DIR/relay_links.json")"
-check "链路记录入口 tag" "vless-in-8443" "$(jq -r '."vless-in-8443".entry_tag' "$RELAY_AUX_DIR/relay_links.json")"
+printf '\n1\n\n\n' | _finalize_relay_setup "$reuse_out" > "$WORK/reuse.log" 2>&1; rc=$?
+[ "$rc" -eq 0 ] || sed -n '1,40p' "$WORK/reuse.log" >&2
+check_rc "克隆入口创建成功" 0 "$rc"
+clone_tag=$(jq -r '.inbounds[0].tag' "$RELAY_CONFIG_FILE")
+clone_port=$(jq -r '.inbounds[0].listen_port' "$RELAY_CONFIG_FILE")
+check "克隆入口 tag 带 clone 前缀" "yes" \
+    "$([[ "$clone_tag" =~ ^clone-vless-in-[0-9]+$ ]] && echo yes || echo no)"
+check "克隆入口换到新端口" "yes" \
+    "$([[ -n "$clone_port" && "$clone_port" != "8443" ]] && echo yes || echo no)"
+check "克隆沿用原凭据" "11111111-2222-3333-4444-555555555555" \
+    "$(jq -r '.inbounds[0].users[0].uuid' "$RELAY_CONFIG_FILE")"
+check "克隆沿用原 TLS 设置" "www.example.com" "$(jq -r '.inbounds[0].tls.server_name' "$RELAY_CONFIG_FILE")"
+check "落地出口已写入" "relay-out-${clone_port}" "$(jq -r '.outbounds[0].tag' "$RELAY_CONFIG_FILE")"
+check "路由指向克隆入口" "$clone_tag" "$(jq -r '.route.rules[0].inbound' "$RELAY_CONFIG_FILE")"
+check "链路记录标记自建" "true" "$(jq -r --arg t "$clone_tag" '.[$t].inbound_owned' "$RELAY_AUX_DIR/relay_links.json")"
+check "链路记录来源为克隆" "clone" "$(jq -r --arg t "$clone_tag" '.[$t].entry_source' "$RELAY_AUX_DIR/relay_links.json")"
+check "链路记录不是整段复用" "false" "$(jq -r --arg t "$clone_tag" '.[$t].entry_reused' "$RELAY_AUX_DIR/relay_links.json")"
+check "链路记录克隆来源节点" "vless-in-8443" "$(jq -r --arg t "$clone_tag" '.[$t].source_tag' "$RELAY_AUX_DIR/relay_links.json")"
+check "链路名称默认原名加 Relay" "复用入口-Relay" "$(jq -r --arg t "$clone_tag" '.[$t].node_name' "$RELAY_AUX_DIR/relay_links.json")"
+check "分享链接改写为新端口" "$clone_port" \
+    "$(jq -r --arg t "$clone_tag" '.[$t].link' "$RELAY_AUX_DIR/relay_links.json" | sed -E 's#.*@[^@/]*:([0-9]+).*#\1#')"
 check "主配置节点保持不动" "1" "$(jq '.inbounds | length' "$MAIN_CONFIG_FILE")"
+check "主配置节点端口未改" "8443" "$(jq -r '.inbounds[0].listen_port' "$MAIN_CONFIG_FILE")"
 
-# 删除复用链路只能摘路由，不能动主配置节点。
+# 删除克隆链路只摘本链路，主配置节点原样保留。
 printf '1\n' | _delete_relay > "$WORK/del.log" 2>&1; rc=$?
-check_rc "删除复用链路成功" 0 "$rc"
+check_rc "删除克隆链路成功" 0 "$rc"
 check "删除后主配置节点仍在" "1" "$(jq '.inbounds | length' "$MAIN_CONFIG_FILE")"
+check "删除后克隆 inbound 已清空" "0" "$(jq '.inbounds | length' "$RELAY_CONFIG_FILE")"
 check "删除后路由已清空" "0" "$(jq '.route.rules | length' "$RELAY_CONFIG_FILE")"
 check "删除后出口已清空" "0" "$(jq '[.outbounds[] | select(.tag | startswith("relay-out-"))] | length' "$RELAY_CONFIG_FILE")"
-check "删除后链路记录消失" "false" "$(jq 'has("vless-in-8443")' "$RELAY_AUX_DIR/relay_links.json")"
+check "删除后链路记录消失" "false" "$(jq --arg t "$clone_tag" 'has($t)' "$RELAY_AUX_DIR/relay_links.json")"
 
-# 清空全部同样保留主配置节点与它的证书。
+# 清空全部同样只删克隆件，主节点与它的证书不动。
 seed_reuse_fixture
 printf '{}\n' > "$RELAY_AUX_DIR/relay_links.json"
 printf 'reuse-cert\n' > "$RELAY_AUX_DIR/vless-in-8443.pem"
-printf '2\n1\n' | _finalize_relay_setup "$reuse_out" > "$WORK/reuse2.log" 2>&1
+printf '\n1\n39005\n自定义链路名\n' | _finalize_relay_setup "$reuse_out" > "$WORK/reuse2.log" 2>&1
+check "克隆时可自定义链路名称" "自定义链路名" \
+    "$(jq -r '."clone-vless-in-39005".node_name' "$RELAY_AUX_DIR/relay_links.json")"
 _clear_all_relays > "$WORK/clear.log" 2>&1; rc=$?
 [ "$rc" -eq 0 ] || sed -n '1,30p' "$WORK/clear.log" >&2
 check_rc "清空全部成功" 0 "$rc"
