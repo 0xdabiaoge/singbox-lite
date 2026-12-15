@@ -486,12 +486,6 @@ Mihomo 的 `support-x25519mlkem768` 是客户端配置字段，不写入 Xray �
 - 新增 Snell v6 直连节点，默认使用 `mode: default` 并为每条节点生成独立 PSK。支持 TCP 监听、UDP 转发，以及 Mihomo YAML、sing-box 自定义 JSON 和 Surge 配置行导出。Mihomo 客户端需使用 `1.19.34` 或以上版本。
 - `[13] 更新脚本` 现在会逐个比较四个组件的内容。内容相同时提示无变化，有变化时列出实际替换的组件。更新结果会显示主脚本路径和固定核心目标，方便在重新打开脚本前核对。
 
-### 2026.12.15
-
-- sing-box 侧 `[1] 添加节点` 新增 `[14] VLESS + XHTTP + TLS`，用于自有域名 + 证书直连，或经 Cloudflare/Nginx 的 H2 回源（Reality 无法过 CDN）。创建前检查必须是 Biao-Box，官方 sing-box 会被拦截；证书沿用 VLESS + WS + TLS 的自签名或自定义证书流程。入站为标准 TLS（`alpn: ["h2"]`）加 `transport: {type: xhttp, mode: auto}`，`flow` 为空；分享链接使用 `security=tls`、`type=xhttp`、`mode=stream-one`，自签证书优先写 `pcs` 指纹；同时写入 Mihomo YAML（`network: xhttp`、`mode: stream-one`、`alpn: [h2]`）。节点识别、查看链接、修改（名称、地址、端口、UUID、SNI/证书、XHTTP 路径）、删除均支持该类型。切回官方核心前的 XHTTP 检查按 `transport.type == "xhttp"` 判断，已覆盖该类型。
-- 中转第三方导入中手动输入的 HTTP/HTTPS 代理密码、SOCKS5 密码，以及导入 ENC2 Token 时的解密口令，由不回显输入（`read -s`）改为可见输入。此前在部分手机 SSH 客户端上输入不显示，容易被误认为无法输入。同时修正 SOCKS5 和 HTTP 代理密码输入后的换行：该换行原先被命令替换收集，屏幕上不换行，导致“已解析落地节点”等提示接在密码行后面。
-- 主脚本版本号 `36` → `37`。
-
 ### 2026.12.03
 
 - 主菜单 `[15] → [3]` 安装自维护 Biao-Box 时改为始终拉取 `0xdabiaoge/sblite-core` 的最新稳定版，不再把某一产品号（例如 `v1.0.0`）当成安装目标。菜单和脚本更新提示也不再展示锁定产品号。发现最新稳定版时，会依次尝试 GitHub Releases 列表中的最高 `vX.Y.Z`、`/releases/latest`、稳定标签对应的 `/releases/tags/<tag>`，以及文档约定的资产直链和 `sha256sums.txt`，以便在 Releases 列表 API 为空时仍能安装。官方锁仍然只阻止 `[1]`，不会挡住 `[3]`。
@@ -526,3 +520,10 @@ Mihomo 的 `support-x25519mlkem768` 是客户端配置字段，不写入 Xray �
 - 主脚本新增 VLESS + XHTTP + Reality（菜单 [13]），服务端 `mode=auto`，分享链接与 Clash/Mihomo YAML 使用 `mode=stream-one`，`flow` 为空。
 - 核心安装/更新改为下载自维护核心固定版 `1.14.7-sblite.1`（当时产品名为 sblite-core）。官方 sing-box 不能运行该 XHTTP 入站。
 - 修正 Xray 管理器中 VLESS + XHTTP + Reality 分享链接原先写 `mode=auto`、与 YAML 的 `stream-one` 不一致的问题。
+
+### 2026.12.15
+
+- sing-box 侧 `[1] 添加节点` 新增 `[14] VLESS + XHTTP + TLS`，用于自有域名 + 证书直连，或经 Cloudflare/Nginx 的 H2 回源（Reality 无法过 CDN）。创建前检查必须是 Biao-Box，官方 sing-box 会被拦截；证书沿用 VLESS + WS + TLS 的自签名或自定义证书流程。入站为标准 TLS（`alpn: ["h2"]`）加 `transport: {type: xhttp, mode: auto}`，`flow` 为空；分享链接使用 `security=tls`、`type=xhttp`、`mode=stream-one`，自签证书优先写 `pcs` 指纹；同时写入 Mihomo YAML（`network: xhttp`、`mode: stream-one`、`alpn: [h2]`）。节点识别、查看链接、修改（名称、地址、端口、UUID、SNI/证书、XHTTP 路径）、删除均支持该类型。切回官方核心前的 XHTTP 检查按 `transport.type == "xhttp"` 判断，已覆盖该类型。
+- 中转第三方导入中手动输入的 HTTP/HTTPS 代理密码、SOCKS5 密码，以及导入 ENC2 Token 时的解密口令，由不回显输入（`read -s`）改为可见输入。此前在部分手机 SSH 客户端上输入不显示，容易被误认为无法输入。同时修正 SOCKS5 和 HTTP 代理密码输入后的换行：该换行原先被命令替换收集，屏幕上不换行，导致“已解析落地节点”等提示接在密码行后面。
+- 主脚本版本号 `36` → `37`。
+
