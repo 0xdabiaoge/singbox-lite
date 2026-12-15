@@ -1397,8 +1397,8 @@ _manual_http_outbound() {
     password=""
     if [[ "$auth_choice" =~ ^[Yy]$ ]]; then
         read -r -p "  用户名: " username
-        read -r -s -p "  密码: " password
-        echo ""
+        read -r -p "  密码 (输入内容会显示在屏幕上): " password
+        echo "" >&2
         if [ -z "$username" ] || [ -z "$password" ]; then
             _error "用户名和密码不能为空"
             return 1
@@ -1541,8 +1541,8 @@ _manual_socks_outbound() {
     fi
     if [ "$auth_mode" = "auth" ]; then
         read -r -p "  SOCKS5 用户名: " username
-        read -r -s -p "  SOCKS5 密码: " password
-        echo ""
+        read -r -p "  SOCKS5 密码 (输入内容会显示在屏幕上): " password
+        echo "" >&2
         if [ -z "$username" ] || [ -z "$password" ]; then
             _error "用户名和密码不能为空"
             return 1
@@ -2712,7 +2712,7 @@ _relay_config() {
         _info "检测到新版分离式加密 Token。"
         local passphrase encrypted_data
         encrypted_data="${token_input#ENC2:}"
-        read -r -s -p "  请输入单独收到的解密口令: " passphrase
+        read -r -p "  请输入单独收到的解密口令 (输入内容会显示在屏幕上): " passphrase
         echo ""
         decoded_json=$(printf '%s' "$encrypted_data" | openssl enc -aes-256-cbc -pbkdf2 -d -a -A -pass fd:3 3<<<"$passphrase" 2>/dev/null)
         if [ -z "$decoded_json" ] || ! echo "$decoded_json" | jq . >/dev/null 2>&1; then

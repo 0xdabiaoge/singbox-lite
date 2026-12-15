@@ -6,7 +6,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:
 umask 077
 
 # 基础路径定义
-export SCRIPT_VERSION="36"
+export SCRIPT_VERSION="37"
 export DEFAULT_SNI="www.analog.com"
 export WS_EARLY_DATA_SIZE="2560"
 export WS_EARLY_DATA_HEADER="Sec-WebSocket-Protocol"
@@ -4221,6 +4221,12 @@ _show_node_link() {
             [[ -z "$sni" ]] && sni="$DEFAULT_SNI"
             url="vless://${uuid}@${link_ip}:${port}?security=reality&encryption=none&pbk=$(_url_encode "${pk}")&fp=chrome&type=xhttp&mode=stream-one&path=$(_url_encode "$xhttp_path")&sni=$(_url_encode "$sni")&sid=${sid}&support-x25519mlkem768=true#$(_url_encode "$name")"
             ;;
+        "vless-xhttp-tls")
+            # 参数: uuid, sni, xhttp_path, skip_verify, cert_path
+            local uuid="$1" sni="${2:-$DEFAULT_SNI}" xhttp_path="${3:-/}" skip_verify="$4" cert_path="$5"
+            local insecure_param=$(_tls_insecure_params "$skip_verify" "$cert_path")
+            url="vless://${uuid}@${link_ip}:${port}?security=tls&encryption=none&type=xhttp&mode=stream-one&path=$(_url_encode "$xhttp_path")&host=$(_url_encode "$sni")&sni=$(_url_encode "$sni")&fp=chrome&alpn=h2${insecure_param}#$(_url_encode "$name")"
+            ;;
         "vless-ws-tls")
             # 参数: uuid, sni, ws_path, skip_verify
             local uuid="$1" sni="${2:-$DEFAULT_SNI}" ws_path="$3" skip_verify="$4" cert_path="$5"
@@ -5357,6 +5363,103 @@ _add_vless_xhttp_reality() {
     _show_node_link "vless-xhttp-reality" "$name" "$link_ip" "$port" "$tag" "$uuid" "$server_name" "$public_key" "$short_id" "$path" || return 1
 }
 
+_add_vless_xhttp_tls() {
+    _require_biaobox_core || return 1
+    [ -z "$server_ip" ] && server_ip=$(_get_ip)
+    local client_server_addr="${server_ip}"
+    local camouflage_domain=""
+    local port=""
+    local path=""
+
+    _info "--- VLESS + XHTTP + TLS 设置向导 ---"
+    _info "请输入客户端用于“连接”的地址:"
+    _info "  - (推荐) 直接回车, 使用VPS的公网 IP: ${server_ip}"
+    _info "  - (其他) 您也可以手动输入一个IP或域名"
+    read -p "请输入连接地址 (默认: ${server_ip}): " connection_address
+    client_server_addr=${connection_address:-$server_ip}
+
+    _info "请输入您的“域名/SNI”，这个域名必须是您证书对应的域名。"
+    _info " (例如: xxx.741865.xyz；经 Cloudflare 回源时填绑定的域名)"
+    read -p "请输入域名/SNI: " camouflage_domain
+    [[ -z "$camouflage_domain" ]] && _error "域名/SNI 不能为空" && return 1
+
+    while true; do
+        read -p "请输入监听端口 (直连模式下首推 443 端口): " port
+        [[ -z "$port" ]] && _error "端口不能为空" && continue
+        _check_port_conflict "$port" "tcp" && continue
+        break
+    done
+
+    path="/$(${SINGBOX_BIN} generate rand --hex 6)"
+    read -p "请输入 XHTTP 路径 (默认: ${path}): " custom_path
+    path=${custom_path:-$path}
+    if [[ "$path" != /* || "$path" == *[[:space:]?#]* ]]; then
+        _error "XHTTP 路径须以 / 开头，且不能包含空白、? 或 #。"
+        return 1
+    fi
+
+    # 提前定义 tag，用于证书文件命名
+    local tag="vless-xhttp-tls-in-${port}"
+    local cert_path=""
+    local key_path=""
+    local skip_verify=false
+
+    # --- 证书选择（与 VLESS + WS + TLS 一致）---
+    local cert_choice="1"
+    echo ""
+    echo "请选择证书类型:"
+    echo "  1) 自动生成自签名证书 (适合CF回源/直连跳过验证)"
+    echo "  2) 手动上传证书文件 (acme.sh签发/Cloudflare源证书等)"
+    read -p "请选择 [1-2] (默认: 1): " cert_choice
+    cert_choice=${cert_choice:-1}
+
+    if [ "$cert_choice" == "1" ]; then
+        cert_path="${SINGBOX_DIR}/${tag}.pem"
+        key_path="${SINGBOX_DIR}/${tag}.key"
+        _generate_self_signed_cert "$camouflage_domain" "$cert_path" "$key_path" || return 1
+        skip_verify=true
+        _info "已生成自签名证书，客户端将跳过证书验证。"
+    else
+        _info "请输入 ${camouflage_domain} 对应的证书文件路径。"
+        _info "  - (推荐) 使用 acme.sh 签发的 fullchain.pem"
+        _info "  - (或)   使用 Cloudflare 源服务器证书"
+        read -p "请输入证书文件 .pem/.crt 的完整路径: " cert_path
+        [[ ! -f "$cert_path" ]] && _error "证书文件不存在: ${cert_path}" && return 1
+
+        read -p "请输入私钥文件 .key 的完整路径: " key_path
+        [[ ! -f "$key_path" ]] && _error "私钥文件不存在: ${key_path}" && return 1
+
+        read -p "$(echo -e ${YELLOW}"您是否正在使用 Cloudflare 源服务器证书 (或自签名证书)? (y/N): "${NC})" use_origin_cert
+        if [[ "$use_origin_cert" == "y" || "$use_origin_cert" == "Y" ]]; then
+            skip_verify=true
+            _warning "已启用 'skip-cert-verify: true'。这将跳过证书验证。"
+        fi
+    fi
+
+    local default_name="VLESS-XHTTP-TLS-${port}"
+    read -p "请输入节点名称 (默认: ${default_name}): " custom_name
+    local name=${custom_name:-$default_name}
+
+    local uuid=$(${SINGBOX_BIN} generate uuid)
+    local yaml_ip="$client_server_addr"
+    yaml_ip="${yaml_ip#[}"; yaml_ip="${yaml_ip%]}"
+
+    local inbound_json=$(jq -n --arg t "$tag" --arg p "$port" --arg u "$uuid" --arg sn "$camouflage_domain" \
+        --arg cp "$cert_path" --arg kp "$key_path" --arg pa "$path" \
+        '{"type":"vless","tag":$t,"listen":"::","listen_port":($p|tonumber),"users":[{"uuid":$u,"flow":""}],"tls":{"enabled":true,"server_name":$sn,"alpn":["h2"],"certificate_path":$cp,"key_path":$kp},"transport":{"type":"xhttp","path":$pa,"mode":"auto"}}')
+    _atomic_modify_json "$CONFIG_FILE" ".inbounds += [$inbound_json] | .inbounds |= unique_by(.tag)" || return 1
+
+    local proxy_json=$(jq -n --arg n "$name" --arg s "$yaml_ip" --arg p "$port" --arg u "$uuid" --arg sn "$camouflage_domain" \
+        --arg pa "$path" --arg skip_verify_bool "$skip_verify" \
+        '{"name":$n,"type":"vless","server":$s,"port":($p|tonumber),"uuid":$u,"tls":true,"network":"xhttp","servername":$sn,"alpn":["h2"],"client-fingerprint":"chrome","skip-cert-verify":($skip_verify_bool == "true"),"xhttp-opts":{"path":$pa,"mode":"stream-one","host":$sn}}')
+    _add_node_to_yaml "$proxy_json" || { _rollback_main_node_creation "$tag"; return 1; }
+    _success "VLESS + XHTTP + TLS 节点 [${name}] 添加成功!"
+    _info "服务端 mode=auto，客户端分享链接与 Clash/Mihomo YAML 使用 mode=stream-one；flow 为空；ALPN 仅 h2。需要 Biao-Box 核心，官方 sing-box 无法启动该入站。"
+    _show_cdn_guidance "${camouflage_domain}" "${port}"
+
+    _show_node_link "vless-xhttp-tls" "$name" "$client_server_addr" "$port" "$tag" "$uuid" "$camouflage_domain" "$path" "$skip_verify" "$cert_path" || return 1
+}
+
 _add_vless_tcp() {
     local node_ip="${server_ip}"
     [[ "$BATCH_MODE" == "true" && -n "$BATCH_IP" ]] && node_ip="$BATCH_IP"
@@ -6087,8 +6190,9 @@ _view_nodes() {
                 # [资源优化] 合并 VLESS 关键字段读取，避免循环内多次 jq
                 local _vless_fields
                 # [加固] 智能回溯 SNI: 优先 .tls.server_name, 备选 .tls.reality.handshake.server, 保底 www.analog.com
-            _vless_fields=$(echo "$node" | jq -r '[.users[0].uuid, (.users[0].flow // ""), (.tls.reality.enabled // false | tostring), (.transport.type // ""), (.tls.enabled // false | tostring), (.tls.server_name // .tls.reality.handshake.server // "www.analog.com"), (.tls.certificate_path // ""), (.transport.path // ""), (.transport.service_name // "")] | @tsv')
-            IFS=$'\t' read -r uuid flow is_reality transport_type tls_enabled tls_sn cert_path ws_path grpc_service_name <<< "$_vless_fields"
+            _vless_fields=$(echo "$node" | jq -r '[.users[0].uuid, (.users[0].flow // ""), (.tls.reality.enabled // false | tostring), (.transport.type // ""), (.tls.enabled // false | tostring), (.tls.server_name // .tls.reality.handshake.server // "www.analog.com"), (.tls.certificate_path // ""), (.transport.path // ""), (.transport.service_name // "")] | join("\u001f")')
+            # flow 为空（XHTTP）时 @tsv + 按 Tab 读取会吞掉空字段导致后续字段错位，改用 \u001f 分隔。
+            IFS=$'\x1f' read -r uuid flow is_reality transport_type tls_enabled tls_sn cert_path ws_path grpc_service_name <<< "$_vless_fields"
                 
                 # [加固] 确保 Reality + Vision 模式下的流量控制字段非空 (v2rayN 要求)
                 # XHTTP + Reality 不能叠加 Vision，必须保持 flow 为空。
@@ -6110,6 +6214,14 @@ _view_nodes() {
                     local sn="$tls_sn"
                     local fp="chrome"
                     url="vless://${uuid}@${link_ip}:${port}?security=reality&encryption=none&pbk=$(_url_encode "${pk}")&fp=${fp}&type=tcp&flow=${flow}&sni=${sn}&sid=${sid}&support-x25519mlkem768=true#$(_url_encode "$display_name")"
+                elif [ "$transport_type" == "xhttp" ] && [ "$tls_enabled" == "true" ]; then
+                    # VLESS + XHTTP + TLS（非 Reality）：不能落到下面的 type=tcp 分支。
+                    local sn="$tls_sn"
+                    local xhttp_path="$ws_path"
+                    [ -n "$xhttp_path" ] || xhttp_path="/"
+                    local skip_verify=$(_get_proxy_field "$proxy_name_to_find" '."skip-cert-verify"')
+                    local insecure_param=$(_tls_insecure_params "$skip_verify" "$cert_path")
+                    url="vless://${uuid}@${link_ip}:${port}?security=tls&encryption=none&type=xhttp&mode=stream-one&path=$(_url_encode "$xhttp_path")&host=$(_url_encode "$sn")&sni=$(_url_encode "$sn")&fp=chrome&alpn=h2${insecure_param}#$(_url_encode "$display_name")"
                 elif [ "$transport_type" == "ws" ]; then
                     # ws_path 已在上方合并提取
                     local sn="$tls_sn"
@@ -6688,6 +6800,7 @@ _detect_main_node_variant() {
         .inbounds[]? | select(.tag == $tag) |
         if .type == "vless" and (.tls.reality.enabled // false) and .transport.type == "xhttp" then "vless-xhttp-reality"
         elif .type == "vless" and (.tls.reality.enabled // false) then "vless-reality"
+        elif .type == "vless" and (.tls.enabled // false) and .transport.type == "xhttp" then "vless-xhttp-tls"
         elif .type == "vless" and .transport.type == "ws" then "vless-ws-tls"
         elif .type == "vless" and .transport.type == "grpc" then "vless-grpc-tls"
         elif .type == "vless" then "vless-tcp"
@@ -6816,6 +6929,19 @@ _refresh_modified_node_artifacts() {
                 _atomic_modify_yaml "$CLASH_YAML_FILE" '(.proxies[] | select(.name == env(NEW_NAME))) |= (.uuid = env(NODE_UUID) | .servername = env(NODE_SNI) | .network = "xhttp" | .alpn = ["h2"] | .["client-fingerprint"] = "chrome" | del(.flow) | .["reality-opts"]["public-key"] = env(NODE_PUBLIC_KEY) | .["reality-opts"]["short-id"] = env(NODE_SHORT_ID) | .["reality-opts"]["support-x25519mlkem768"] = true | .["xhttp-opts"].path = env(NODE_PATH) | .["xhttp-opts"].mode = "stream-one")' || return 1
             fi
             _show_node_link "$variant" "$name" "$client_server" "$port" "$tag" "$uuid" "$sni" "$public_key" "$short_id" "$path" || return 1
+            ;;
+        vless-xhttp-tls)
+            uuid=$(printf '%s' "$node" | jq -r '.users[0].uuid')
+            sni=$(printf '%s' "$node" | jq -r '.tls.server_name // empty')
+            cert_path=$(printf '%s' "$node" | jq -r '.tls.certificate_path // empty')
+            key_path=$(printf '%s' "$node" | jq -r '.tls.key_path // empty')
+            path=$(printf '%s' "$node" | jq -r '.transport.path // "/"')
+            skip_verify=$(_get_proxy_field "$name" '."skip-cert-verify" // false')
+            if [ "$yaml_enabled" = "true" ]; then
+                export NODE_UUID="$uuid" NODE_SNI="$sni" NODE_PATH="$path" NODE_SKIP_VERIFY="$skip_verify"
+                _atomic_modify_yaml "$CLASH_YAML_FILE" '(.proxies[] | select(.name == env(NEW_NAME))) |= (.uuid = env(NODE_UUID) | .servername = env(NODE_SNI) | .tls = true | .network = "xhttp" | .alpn = ["h2"] | .["client-fingerprint"] = "chrome" | ."skip-cert-verify" = (env(NODE_SKIP_VERIFY) == "true") | del(.flow) | del(.["reality-opts"]) | .["xhttp-opts"].path = env(NODE_PATH) | .["xhttp-opts"].mode = "stream-one" | .["xhttp-opts"].host = env(NODE_SNI))' || return 1
+            fi
+            _show_node_link "$variant" "$name" "$client_server" "$port" "$tag" "$uuid" "$sni" "$path" "$skip_verify" "$cert_path" || return 1
             ;;
         vless-ws-tls|vless-grpc-tls)
             uuid=$(printf '%s' "$node" | jq -r '.users[0].uuid')
@@ -7619,7 +7745,7 @@ _modify_node_apply() (
                 shadowsocks-shadowtls)
                     _atomic_modify_json "$CONFIG_FILE" '(.inbounds[] | select(.tag == $tag) | .handshake.server) = $sni' --arg tag "$tag" --arg sni "$arg1" || return 1
                     ;;
-                vless-ws-tls|vless-grpc-tls|trojan-ws-tls|anytls|hysteria2|tuic)
+                vless-ws-tls|vless-grpc-tls|vless-xhttp-tls|trojan-ws-tls|anytls|hysteria2|tuic)
                     local cert_path key_path skip_verify
                     if [ "$arg2" = "self_signed" ]; then
                         cert_path="${SINGBOX_DIR}/${tag}.pem"
@@ -7646,7 +7772,7 @@ _modify_node_apply() (
             ;;
         transport)
             case "$variant" in
-                vless-ws-tls|trojan-ws-tls|vless-xhttp-reality)
+                vless-ws-tls|trojan-ws-tls|vless-xhttp-reality|vless-xhttp-tls)
                     _atomic_modify_json "$CONFIG_FILE" '(.inbounds[] | select(.tag == $tag) | .transport.path) = $value' --arg tag "$tag" --arg value "$arg1" || return 1 ;;
                 vless-grpc-tls)
                     _atomic_modify_json "$CONFIG_FILE" '(.inbounds[] | select(.tag == $tag) | .transport.service_name) = $value' --arg tag "$tag" --arg value "$arg1" || return 1 ;;
@@ -7822,10 +7948,11 @@ _modify_node() {
     esac
     case "$variant" in
         vless-reality|vless-xhttp-reality|any-reality|shadowsocks-shadowtls) echo "  5) 修改伪装域名/SNI" ;;
-        vless-ws-tls|vless-grpc-tls|trojan-ws-tls|anytls|hysteria2|tuic) echo "  5) 修改 SNI 与证书" ;;
+        vless-ws-tls|vless-grpc-tls|vless-xhttp-tls|trojan-ws-tls|anytls|hysteria2|tuic) echo "  5) 修改 SNI 与证书" ;;
     esac
     case "$variant" in
         vless-xhttp-reality) echo "  6) 重新生成 Reality 密钥和 Short ID"; echo "  7) 修改 XHTTP 路径" ;;
+        vless-xhttp-tls) echo "  6) 修改 XHTTP 路径" ;;
         vless-reality|any-reality) echo "  6) 重新生成 Reality 密钥和 Short ID" ;;
         vless-ws-tls|trojan-ws-tls) echo "  6) 修改 WebSocket 路径" ;;
         vless-grpc-tls) echo "  6) 修改 gRPC serviceName" ;;
@@ -7901,7 +8028,7 @@ _modify_node() {
                     [[ "$value" =~ ^[A-Za-z0-9._-]+$ ]] || { _error "伪装域名格式无效。"; return 1; }
                     _confirm_node_change "$tag" "$expected_node" "$expected_metadata" "$proxy_name" identity "$value"
                     ;;
-                vless-ws-tls|vless-grpc-tls|trojan-ws-tls|anytls|hysteria2|tuic)
+                vless-ws-tls|vless-grpc-tls|vless-xhttp-tls|trojan-ws-tls|anytls|hysteria2|tuic)
                     current=$(printf '%s' "$expected_node" | jq -r '.tls.server_name // empty')
                     [ -n "$current" ] || current=$(_get_proxy_field "$proxy_name" '.sni // .servername // ""')
                     read -r -p "请输入新 SNI/证书域名 (当前: ${current}): " value
@@ -7931,6 +8058,15 @@ _modify_node() {
                     read -r -p "重新生成后旧客户端将立即失效，确认继续？[y/N]: " confirm
                     [[ "$confirm" =~ ^[Yy]$ ]] || return
                     _modify_node_apply "$tag" "$expected_node" "$expected_metadata" "$proxy_name" reality_keys
+                    ;;
+                vless-xhttp-tls)
+                    current=$(printf '%s' "$expected_node" | jq -r '.transport.path // "/"')
+                    read -r -p "请输入新 XHTTP 路径 (当前: ${current}): " value
+                    if [[ "$value" != /* || "$value" == *[[:space:]?#]* ]]; then
+                        _error "XHTTP 路径须以 / 开头，且不能包含空白、? 或 #。"
+                        return 1
+                    fi
+                    _confirm_node_change "$tag" "$expected_node" "$expected_metadata" "$proxy_name" transport "$value"
                     ;;
                 vless-ws-tls|trojan-ws-tls)
                     current=$(printf '%s' "$expected_node" | jq -r '.transport.path // "/"')
@@ -8186,7 +8322,7 @@ _require_biaobox_core() {
     if ! _singbox_core_is_biaobox; then
         local ver
         ver=$(${SINGBOX_BIN} version 2>/dev/null | head -n 1)
-        _error "当前核心不是 Biao-Box（${ver:-未知}）。官方 sing-box 无法启动 VLESS + XHTTP + Reality 入站。"
+        _error "当前核心不是 Biao-Box（${ver:-未知}）。官方 sing-box 无法启动 XHTTP 入站（VLESS + XHTTP + Reality / VLESS + XHTTP + TLS）。"
         _info "请前往主菜单 [15] → [3] 安装自维护版 Biao-Box。"
         return 1
     fi
@@ -9505,6 +9641,7 @@ _show_add_node_menu() {
     echo -e "    ${GREEN}[10]${NC} SOCKS5"
     echo -e "    ${GREEN}[12]${NC} Snell v6"
     echo -e "    ${GREEN}[13]${NC} VLESS + XHTTP + Reality"
+    echo -e "    ${GREEN}[14]${NC} VLESS + XHTTP + TLS"
     echo ""
     
     echo -e "  ${CYAN}【快捷功能】${NC}"
@@ -9515,7 +9652,7 @@ _show_add_node_menu() {
     echo -e "    ${YELLOW}[0]${NC} 返回主菜单"
     echo ""
     
-    read -p "  请输入选项 [0-13]: " choice
+    read -p "  请输入选项 [0-14]: " choice
 
     # 如果输入包含逗号或空格，自动进入批量处理模式
     if [[ "$choice" == *","* ]] || [[ "$choice" == *" "* ]]; then
@@ -9537,6 +9674,7 @@ _show_add_node_menu() {
         11) _run_main_create_transaction _batch_create_nodes ;;
         12) _run_main_create_transaction _add_snell_v6 ;;
         13) _run_main_create_transaction _add_vless_xhttp_reality ;;
+        14) _run_main_create_transaction _add_vless_xhttp_tls ;;
         0) return ;;
         *) _error "无效输入，请重试。"; return 1 ;;
     esac

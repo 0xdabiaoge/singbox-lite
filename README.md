@@ -2,7 +2,7 @@
 
 一套面向 Linux 服务器的 sing-box + Xray 双核心管理脚本，提供节点创建、服务管理、落地/中转、第三方节点导入、端口转发、Argo 隧道和 Clash/Mihomo 配置输出。
 
-当前文档按以下脚本版本整理：`singbox.sh v36`、`advanced_relay.sh`（与主脚本一同维护）、`xray_manager.sh v3.1.8`。
+当前文档按以下脚本版本整理：`singbox.sh v37`、`advanced_relay.sh`（与主脚本一同维护）、`xray_manager.sh v3.1.8`。
 
 > 脚本需要 root 权限。请仅在拥有管理权或明确授权的服务器和网络中使用。
 
@@ -19,7 +19,7 @@
 
 - sing-box 与 Xray 双核心可独立安装、更新和运行。
 - 节点创建、查看、删除、端口修改、批量创建和分享链接输出。
-- VLESS、Trojan、Hysteria2、TUIC、AnyTLS、Shadowsocks、SOCKS5 等协议管理。主脚本新增 **VLESS + XHTTP + Reality**（需自维护核心 [Biao-Box](https://github.com/0xdabiaoge/sblite-core)）。
+- VLESS、Trojan、Hysteria2、TUIC、AnyTLS、Shadowsocks、SOCKS5 等协议管理。主脚本新增 **VLESS + XHTTP + Reality** 与 **VLESS + XHTTP + TLS**（均需自维护核心 [Biao-Box](https://github.com/0xdabiaoge/sblite-core)）。
 - VLESS-WS / Trojan-WS 的 Argo 临时隧道和固定隧道。
 - 支持本机节点 Token 与第三方落地节点两种接入流程，并可选择多种中转入口协议。
 - nftables 内核转发与 sing-box 用户态转发双引擎，按实际权限自动选择。
@@ -100,7 +100,7 @@ sb
 |  | 19 | Xray 节点管理 |
 | 退出 | 0 | 退出脚本 |
 
-`[5] 修改节点` 会按实际协议显示可用项目。所有主节点均可修改名称、客户端连接地址、端口和认证信息；Reality 可更新伪装域名并轮换密钥，VLESS + XHTTP + Reality 还可修改 XHTTP 路径，TLS 类节点可更新 SNI、自签证书或自定义证书，WebSocket/gRPC 可修改传输路径，Hysteria2 还可调整混淆、端口跳跃和客户端带宽。保存时会统一校验 sing-box 配置并同步元数据、分享链接与 Clash/Mihomo 配置，失败则自动回滚。
+`[5] 修改节点` 会按实际协议显示可用项目。所有主节点均可修改名称、客户端连接地址、端口和认证信息；Reality 可更新伪装域名并轮换密钥，VLESS + XHTTP + Reality 还可修改 XHTTP 路径，VLESS + XHTTP + TLS 可更新 SNI、自签证书或自定义证书并修改 XHTTP 路径，TLS 类节点可更新 SNI、自签证书或自定义证书，WebSocket/gRPC 可修改传输路径，Hysteria2 还可调整混淆、端口跳跃和客户端带宽。保存时会统一校验 sing-box 配置并同步元数据、分享链接与 Clash/Mihomo 配置，失败则自动回滚。
 
 ## sing-box 节点协议
 
@@ -108,6 +108,7 @@ sb
 | ---: | --- | --- |
 | 1 | VLESS + TCP + Reality + Vision | `type=tcp`、`security=reality`、`flow=xtls-rprx-vision` |
 | 13 | VLESS + XHTTP + Reality | 需 Biao-Box；服务端 `mode=auto`，客户端链接与 Clash/Mihomo YAML 为 `network: xhttp`、`mode: stream-one`、`alpn: [h2]`、`support-x25519mlkem768: true`；`flow` 必须为空，不要叠加 Vision 或 mux |
+| 14 | VLESS + XHTTP + TLS | 需 Biao-Box；自有域名 + 证书直连，或经 Cloudflare/Nginx 做 H2 回源。证书同 VLESS + WS + TLS，可选自签名或自备证书。服务端 `mode=auto`，分享链接 `security=tls`、`type=xhttp`、`mode=stream-one`、`alpn=h2`、`fp=chrome`，自签证书优先写 `pcs` 指纹；Clash/Mihomo YAML 为 `network: xhttp`、`xhttp-opts.mode: stream-one`、`alpn: [h2]`；`flow` 为空。路径以 `/` 开头，不含空白、`?`、`#`，不强制补尾斜杠 |
 | 2 | VLESS + WebSocket + TLS | 支持自签名或自备证书，可输出直连/CF 场景配置 |
 | 3 | Trojan + WebSocket + TLS | 支持自签名或自备证书，可输出直连/CF 场景配置 |
 | 4 | VLESS + gRPC + TLS | 支持 gRPC TLS 节点创建 |
@@ -157,6 +158,8 @@ ShadowTLS 组合没有通用的单行分享链接，脚本会给出 Mihomo 配�
 | HTTPS / HTTP 代理 | 手动输入 | 显示 HTTPS/HTTP 示例，再输入服务器地址、端口、TLS (HTTPS) 与可选认证 |
 | SOCKS5 无认证 | 手动输入 | 输入服务器地址和端口 |
 | SOCKS5 用户名/密码认证 | 手动输入 | 输入服务器地址、端口、用户名和密码 |
+
+手动输入的 HTTP/HTTPS 代理密码、SOCKS5 密码，以及导入 ENC2 Token 时的解密口令，改为可见输入（提示中注明“输入内容会显示在屏幕上”），避免部分手机 SSH 客户端在不回显输入时看起来无法输入或无法粘贴。请注意这些内容会显示在屏幕上并可能留在终端记录中。
 
 Hysteria2、TUIC、VMess、Trojan、AnyTLS 等其余第三方分享链接不属于当前导入白名单；解析器会明确拒绝，而不是生成可能错误的配置。
 
@@ -482,6 +485,12 @@ Mihomo 的 `support-x25519mlkem768` 是客户端配置字段，不写入 Xray �
 - sing-box 固定核心从 `1.13.21` 更新至 `1.14.4`。已锁定旧版的机器可通过 `[15] → [2]` 安装新固定版，核心通过配置检查并成功启动后才会更新版本锁。
 - 新增 Snell v6 直连节点，默认使用 `mode: default` 并为每条节点生成独立 PSK。支持 TCP 监听、UDP 转发，以及 Mihomo YAML、sing-box 自定义 JSON 和 Surge 配置行导出。Mihomo 客户端需使用 `1.19.34` 或以上版本。
 - `[13] 更新脚本` 现在会逐个比较四个组件的内容。内容相同时提示无变化，有变化时列出实际替换的组件。更新结果会显示主脚本路径和固定核心目标，方便在重新打开脚本前核对。
+
+### 2026.12.15
+
+- sing-box 侧 `[1] 添加节点` 新增 `[14] VLESS + XHTTP + TLS`，用于自有域名 + 证书直连，或经 Cloudflare/Nginx 的 H2 回源（Reality 无法过 CDN）。创建前检查必须是 Biao-Box，官方 sing-box 会被拦截；证书沿用 VLESS + WS + TLS 的自签名或自定义证书流程。入站为标准 TLS（`alpn: ["h2"]`）加 `transport: {type: xhttp, mode: auto}`，`flow` 为空；分享链接使用 `security=tls`、`type=xhttp`、`mode=stream-one`，自签证书优先写 `pcs` 指纹；同时写入 Mihomo YAML（`network: xhttp`、`mode: stream-one`、`alpn: [h2]`）。节点识别、查看链接、修改（名称、地址、端口、UUID、SNI/证书、XHTTP 路径）、删除均支持该类型。切回官方核心前的 XHTTP 检查按 `transport.type == "xhttp"` 判断，已覆盖该类型。
+- 中转第三方导入中手动输入的 HTTP/HTTPS 代理密码、SOCKS5 密码，以及导入 ENC2 Token 时的解密口令，由不回显输入（`read -s`）改为可见输入。此前在部分手机 SSH 客户端上输入不显示，容易被误认为无法输入。同时修正 SOCKS5 和 HTTP 代理密码输入后的换行：该换行原先被命令替换收集，屏幕上不换行，导致“已解析落地节点”等提示接在密码行后面。
+- 主脚本版本号 `36` → `37`。
 
 ### 2026.12.03
 
