@@ -317,179 +317,11 @@ Mihomo 的 `support-x25519mlkem768` 是客户端配置字段，不写入 Xray �
 - 脚本 `v38`：新建主配置写入 `log.level=warn`；存量机器在进入主脚本或升级/切换核心时，若合并后仍缺少有效级别且未 `disabled`，则仅向主配置补 `warn`，保留已有级别、禁用状态与其它自定义 log 字段；候选配置先与真实 `relay.json` 组合校验再原子替换。
 - 目的：避免上游在缺省级别时落到 TRACE，经 journal/syslog 占满系统盘。不改核心、不改 logrotate、不在安装升级流程中清理现场 syslog。
 
-### 2025.12.14
-
-- 新增 AnyTLS 节点及 AnyTLS 中转入口；修复生成落地 Token 时重新获取 IP，改为保留节点创建时使用的地址。
-
-### 2026.01.09
-
-- VLESS-WS-TLS、Trojan-WS-TLS 新增自签证书部署；加入 Argo 临时隧道，并针对 128 MB Debian/Alpine 做初步低内存适配。
-
-### 2026.01.13
-
-- 加入 Hysteria2 端口跳跃和应用层多端口监听，改善 LXC/NAT 环境兼容性；同步优化主脚本与子脚本交互。
-
-### 2026.01.19
-
-- 加入定时重启和时区提示；曾加入快速三节点部署，后续已于 2026.03.08 移除。
-
-### 2026.01.25
-
-- 加入 Argo 固定隧道，可直接从 Cloudflare 提供的 Windows/Linux 命令中提取完整 Tunnel Token。
-
-### 2026.01.27
-
-- 优化测速时的内存回收，降低 sing-box 被杀死的概率；简化 Hysteria2 带宽参数；调整 AnyTLS Padding 以兼顾伪装和性能。
-
-### 2026.02.02
-
-- 节点创建成功后直接显示分享链接；当时新增 SS2022 AES-128-GCM + Padding；默认伪装域名由微软域名调整为苹果域名。
-
-### 2026.02.06
-
-- 项目拆分为 `singbox.sh`、`advanced_relay.sh`、`parser.sh`；扩展落地 Token 和第三方节点中转流程；主菜单加入 Argo 状态，Argo 端口支持自定义。
-
-### 2026.02.15
-
-- 完成主脚本、中转脚本和解析器的进一步重构；加入批量节点部署、端口数量计算、连续端口输入及冲突检查。
-
-### 2026.02.21
-
-- 新增 `xray_manager.sh` 和 Xray-core 双核心管理，支持 8 种 Xray 节点；主菜单加入 Xray 状态；增加 XHTTP/gRPC TLS 等 Cloudflare 回源协议。
-
-### 2026.02.24
-
-- 中转脚本加入 sing-box 用户态端口转发；修复第三方域名节点因默认 DNS 选择造成的连通问题，解析 DNS 改用 Cloudflare。
-
-### 2026.03.01
-
-- 适配 sing-box 1.13 DNS 结构并保留逃生环境变量；Alpine 改用 musl 核心；显示 sing-box/Xray 版本；端口转发规则支持命名。
-
-### 2026.03.04
-
-- 修复 Hysteria2 端口跳跃和中转仅监听 IPv4 的问题；sing-box/Xray 统一补充经典 SS、SS2022、Padding 及 Base64 分享链接处理。
-
-### 2026.03.08
-
-- 移除快速三节点部署；核心改为按需手动安装；修复 Argo 隧道小概率未触发进程守护的问题。
-
-### 2026.03.24
-
-- 当时加入 LXC/KVM 环境识别：LXC 使用 sing-box TCP 转发，KVM 使用 iptables TCP+UDP 转发；同时精简交互流程。该引擎策略后续已被 nftables 能力探测替代。
-
-### 2026.04.07
-
-- iptables 转发加入域名目标和定时解析刷新；新增 SS2022 + ShadowTLS v3 组合，并通过 `clash.yaml` 提供客户端配置。
-
-### 2026.04.26
-
-- 完善当时的 iptables 内核转发与 sing-box 用户态转发组合；修复 LXC 环境的 Hysteria2 端口跳跃遗留问题。
-
-### 2026.05.04
-
-- 优化 Docker/Podman Alpine、Debian 安装流程和低内存解压；简化 sing-box/Xray 安装流程；将时间同步拆分为主菜单独立功能。
-
-### 2026.05.24
-
-- 依赖改为首次安装和缺失时检查，减少重复执行包管理器；AnyTLS 增加 Any-Reality 创建选项。
-
-### 2026.05.29
-
-- 端口转发由 iptables 迁移到 nftables；受限 Podman 容器继续使用 sing-box 用户态转发；补充主节点、中转和 Hysteria2 跳跃范围的端口冲突检查。
-
-### 2026.06.11
-
-- Argo 加入 Early Data；sing-box 新增 VLESS + gRPC + TLS；TLS 节点链接加入自签证书 SHA-256 指纹，并分别输出直连与 Cloudflare 场景链接。
-
-### 2026.07.27
-
-- 连接日志加入自动清理，避免小磁盘机器日志占满空间；主菜单加入 sing-box DNS 设置。
-
-### 2026.08
-
-- 增加跨脚本共享锁、原子 JSON/YAML 写入、事务快照和失败回滚；修复 Xray 双栈监听迁移、YAML 精确删除和端口联动更新。
-- 加固核心与工具下载校验、候选配置检查、旧核心回滚，以及 PID、日志、证书、Token、元数据、临时文件和运行目录权限。
-- 完善主节点、中转、Xray、端口转发和 Hysteria2 跳跃范围之间的冲突识别；nftables 域名目标刷新调整为每分钟执行并支持 IPv4/IPv6。
-
-### 2026.08.31
-
-- 修复 128 MB Podman Alpine 安装 sing-box 时可能被 OOM Kill：跳过容器中无效的可选依赖，改为流式下载、校验和解压，并清理中断安装的临时目录。
-- 端口转发改为实际写入测试规则的 nftables 能力探测：LXC/KVM 有权限时使用 nftables，Podman 等受限容器自动降级为 sing-box 用户态转发。
-
-### 2026.09.01
-
-- sing-box 与中转入口统一明确为 `VLESS + TCP + Reality + Vision`，并保留旧内部标签以兼容已有节点。
-- 第三方导入收敛为 VLESS Reality Vision、纯 VLESS TCP、SS AES-128/256-GCM 四个链接选项，以及无认证/带认证两类手动 SOCKS5。
-- VLESS 解析结果显式写入 `network: "tcp"`；中转 schema 同步拒绝缺少 network、非 TCP 传输及不符合所选类型的节点。
-
-### 2026.09.03
-
-- sing-box 核心安装加入二级选择：可跟随最新稳定版，或安装并永久锁定 `1.13.21` 固定版；锁定后拒绝后续核心升级。
-- 固定版与最新版统一校验官方发布状态、精确资产名称、SHA-256 和二进制实际版本，并继续保留组合配置检查、服务启动验证及失败回滚。
-- 按 sing-box 1.14 移除项复核配置：保留 1.12+ typed DNS 和 `default_domain_resolver`，清理已失效的旧版 DNS 兼容环境变量。
-
-### 2026.09.04
-
-- 修复 sing-box 1.14 在部分 Linux/systemd-resolved 环境中使用 local DNS 时查询可能阻塞 10 秒的问题；新配置默认启用 `prefer_go`，旧配置启动时自动迁移并保留原 DNS 地址与解析策略。
-- 继续收紧 128 MB 容器安装路径：Debian 依赖改为逐包、无 recommends、无 dpkg PTY 安装；Podman 默认配置不再启用容易因 UDP 123 受限而阻塞启动的 NTP。
-- 修复服务启动继承共享锁文件描述符、systemd 失败状态未清理，以及 Argo 临时节点空字段错位导致名称和凭据元数据串位的问题。
-- Argo 临时隧道改为结合系统解析与 Cloudflare DoH 确认域名已经完成 DNS 发布后才提交；首个域名未发布时会清理并自动重试一次，避免本机负缓存误判或生成表面成功但无法解析的节点。
-- 修复主卸载先删元数据后停 Argo、遗留 sing-box/Xray 服务与定时器、以及误删用户 MOTD 分隔行的问题；卸载现在按进程、规则、服务、状态的依赖顺序清理。
-- 批量创建进一步校验单一端口范围和 Shadowsocks 选项，避免畸形范围或 Shell 通配符参与拆词；任何非法输入都会在写配置前拒绝。
-- 管理脚本更新改为四个组件全部预下载、校验后再统一提交；任一组件失败会保持整组旧文件，并拒绝把较新的本地版本自动降级。
-- 修复 Alpine/BusyBox 下 Xray 原子 JSON 临时文件模板不兼容；自签 TLS 链接优先使用证书指纹，兼容已移除 `allowInsecure` 的新版 Xray。
-- 修复 Podman 低内存安装跳过 `cron` 后 Argo 节点缺少自动守护的问题：仅在使用 Argo 时按需安装并启动 cron；守护创建失败会回滚节点，避免留下无法自愈的半成品配置。
-- sing-box 与 Xray 统一加入基于物理内存、cgroup `memory.max`/`memory.high` 的 `GOMEMLIMIT`；128 MB 档由 `48MiB` 收紧到约 `40MiB`，并覆盖 systemd、OpenRC、direct 三种启动方式。
-
-### 2026.09.05
-
-- 修复 SS2022 在漂移时钟及容器中的时间补偿策略：默认 NTP 从 `30m` 调整为 `1m`，取消按 Podman 名称删除默认 NTP，加入有界探测与备用源、旧默认配置迁移、自定义配置保护及时间诊断；系统校时不再在容器中尝试修改宿主机时间。
-- 修复 DDNS 端口转发在 cron 精简环境下找不到 `nft`、导致域名 IP 已变化但规则未同步的问题；已有定时任务更新脚本后即可生效，并补充解析、规则更新、回滚与持久化失败日志及失败退出状态。
-- sing-box 与 Xray 的 Shadowsocks 创建菜单统一补齐 `aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`、`xchacha20-ietf-poly1305` 和三种 SS2022 加密方式，并保留原有 Padding、ShadowTLS 组合。
-- SS2022 改为按算法生成严格长度的 Base64 密钥：AES-128 使用 16 字节，AES-256 与 ChaCha20 使用 32 字节；sing-box 批量创建同步支持七种纯 SS 加密方式。
-- sing-box `[5] 修改节点` 在重新生成 Shadowsocks 认证信息时复用相同的密钥规则，并同步更新服务端配置、元数据、分享链接与 Clash/Mihomo 配置。
-
-### 2026.10.22
-
-- PR #18 修复 Argo 节点预览在进入子菜单后分享链接被污染的问题：`_sync_argo_early_data()` 改为逐条紧凑 JSON 读取，避免 VLESS 的空 `password` 字段使后续字段错位；异常 `path` 不再参与链接重生成。旧逻辑持久化的是错误的 `share_link`，元数据 `path` 通常仍保留原值。
-- PR #18 为 Alpine 容器中不可用的 OpenRC cron 服务加入直接启动 `crond` 的回退路径。
-
-### 2026.10.24
-
-- 中转入口新增客户端连接地址选择，支持 IPv4、IPv6 和域名；解决出口 IP 与入口 IP 不同或有多个入口地址时，分享链接和 Clash/Mihomo 配置写错地址的问题。
-- Argo 元数据同步改为逐条 JSON 读取，避免 VLESS 空密码字段造成错位；根据原始 WS 路径识别并重建已有的异常分享链接。
-- Alpine 的 cron 启动在 OpenRC 服务不可用时回退直接运行 `crond`，同时保留正常 OpenRC 环境下的开机启用设置。无 init 的容器仍需在容器启动流程中运行 cron，才能保证容器重启后持续守护。
-
-### 2026.10.29
-
-- Hysteria2 中转入口新增可选 Salamander QUIC 混淆，自动生成混淆密码，并同步写入服务端入站、分享链接和 Clash/Mihomo 配置；端口跳跃范围也同步写入客户端 YAML 的 `ports` 字段。
-
-### 2026.10.30
-
-- Argo 守护改为识别 `cron` 和 `crond` 两种进程名，避免服务已启动却被误判为失败；隧道创建只在保存节点后检查一次守护，手动重启时先确认守护可用。
-- 脚本管理的 NTP 状态仅在首次探测、可达状态变化或配置变化时提示；普通节点操作仍会进行启动前探测，但不会反复打印相同的成功信息。
-- 第三方 HTTP/HTTPS 落地节点导入显示具体链接与手动输入示例；HTTPS 在写配置前探测证书、验证可用 SNI，并仅在取得证书且用户明确确认时允许逐节点跳过校验。
-
-### 2026.10.31
-
-- 修复 Alpine 上 BusyBox 自带 `crontab`/`crond` 导致 Argo 守护误以为开机自启已就绪的问题：实际运行 OpenRC 时按需安装可用的 cron 服务，校验其已加入 `default` 运行级别且处于运行状态；启用失败则拒绝创建没有重启自愈能力的 Argo 节点。已有 Argo 节点在更新后首次打开管理脚本时也会补齐守护；无 OpenRC PID 1 的容器仍需在容器启动流程中运行 cron。
-
-### 2026.11.03
-
-- Xray 节点管理新增 `[5] VLESS + XHTTP + Reality`：生成随机路径、Reality 密钥和分享链接，使用空 flow，并通过既有配置校验、服务重启及失败回滚流程提交。
-- Xray 管理器生成的 Mihomo Reality 节点配置补充 `support-x25519mlkem768: true`；VLESS + XHTTP + Reality 同时输出 H2 / stream-one 的 YAML 条目，并在分享链接中携带同名扩展参数。分享链接导入流程仍取决于客户端或订阅转换器。
-- Xray 添加节点菜单按分组顺序连续编号：Reality `[1-5]`、TLS `[6-8]`、Shadowsocks `[9]`，选项分发与文档同步调整。
-- 主菜单 `[18]` 允许在未安装 sing-box 时进入；中转节点操作仍要求核心。端口转发按实际 nftables 写入能力选择引擎，具备能力时可独立使用内核转发，受限环境缺少核心时明确提示安装后再创建用户态规则。
-
-### 2026.11.04
-
-- 进阶中转与端口转发菜单统一在结果显示后等待一次回车，避免成功或错误提示被下一轮菜单清屏；取消操作和返回上级菜单不增加等待。
-
-### 2026.11.17
-
-- sing-box 固定核心从 `1.13.21` 更新至 `1.14.4`。已锁定旧版的机器可通过 `[15] → [2]` 安装新固定版，核心通过配置检查并成功启动后才会更新版本锁。
-- 新增 Snell v6 直连节点，默认使用 `mode: default` 并为每条节点生成独立 PSK。支持 TCP 监听、UDP 转发，以及 Mihomo YAML、sing-box 自定义 JSON 和 Surge 配置行导出。Mihomo 客户端需使用 `1.19.34` 或以上版本。
-- `[13] 更新脚本` 现在会逐个比较四个组件的内容。内容相同时提示无变化，有变化时列出实际替换的组件。更新结果会显示主脚本路径和固定核心目标，方便在重新打开脚本前核对。
+### 2026.12.15
+
+- sing-box 侧 `[1] 添加节点` 新增 `[14] VLESS + XHTTP + TLS`，用于自有域名 + 证书直连，或经 Cloudflare/Nginx 的 H2 回源（Reality 无法过 CDN）。创建前检查必须是 Biao-Box，官方 sing-box 会被拦截；证书沿用 VLESS + WS + TLS 的自签名或自定义证书流程。入站为标准 TLS（`alpn: ["h2"]`）加 `transport: {type: xhttp, mode: auto}`，`flow` 为空；分享链接使用 `security=tls`、`type=xhttp`、`mode=stream-one`，自签证书优先写 `pcs` 指纹；同时写入 Mihomo YAML（`network: xhttp`、`mode: stream-one`、`alpn: [h2]`）。节点识别、查看链接、修改（名称、地址、端口、UUID、SNI/证书、XHTTP 路径）、删除均支持该类型。切回官方核心前的 XHTTP 检查按 `transport.type == "xhttp"` 判断，已覆盖该类型。
+- 中转第三方导入中手动输入的 HTTP/HTTPS 代理密码、SOCKS5 密码，以及导入 ENC2 Token 时的解密口令，由不回显输入（`read -s`）改为可见输入。此前在部分手机 SSH 客户端上输入不显示，容易被误认为无法输入。同时修正 SOCKS5 和 HTTP 代理密码输入后的换行：该换行原先被命令替换收集，屏幕上不换行，导致“已解析落地节点”等提示接在密码行后面。
+- 主脚本版本号 `36` → `37`。
 
 ### 2026.12.03
 
@@ -526,9 +358,177 @@ Mihomo 的 `support-x25519mlkem768` 是客户端配置字段，不写入 Xray �
 - 核心安装/更新改为下载自维护核心固定版 `1.14.7-sblite.1`（当时产品名为 sblite-core）。官方 sing-box 不能运行该 XHTTP 入站。
 - 修正 Xray 管理器中 VLESS + XHTTP + Reality 分享链接原先写 `mode=auto`、与 YAML 的 `stream-one` 不一致的问题。
 
-### 2026.12.15
+### 2026.11.17
 
-- sing-box 侧 `[1] 添加节点` 新增 `[14] VLESS + XHTTP + TLS`，用于自有域名 + 证书直连，或经 Cloudflare/Nginx 的 H2 回源（Reality 无法过 CDN）。创建前检查必须是 Biao-Box，官方 sing-box 会被拦截；证书沿用 VLESS + WS + TLS 的自签名或自定义证书流程。入站为标准 TLS（`alpn: ["h2"]`）加 `transport: {type: xhttp, mode: auto}`，`flow` 为空；分享链接使用 `security=tls`、`type=xhttp`、`mode=stream-one`，自签证书优先写 `pcs` 指纹；同时写入 Mihomo YAML（`network: xhttp`、`mode: stream-one`、`alpn: [h2]`）。节点识别、查看链接、修改（名称、地址、端口、UUID、SNI/证书、XHTTP 路径）、删除均支持该类型。切回官方核心前的 XHTTP 检查按 `transport.type == "xhttp"` 判断，已覆盖该类型。
-- 中转第三方导入中手动输入的 HTTP/HTTPS 代理密码、SOCKS5 密码，以及导入 ENC2 Token 时的解密口令，由不回显输入（`read -s`）改为可见输入。此前在部分手机 SSH 客户端上输入不显示，容易被误认为无法输入。同时修正 SOCKS5 和 HTTP 代理密码输入后的换行：该换行原先被命令替换收集，屏幕上不换行，导致“已解析落地节点”等提示接在密码行后面。
-- 主脚本版本号 `36` → `37`。
+- sing-box 固定核心从 `1.13.21` 更新至 `1.14.4`。已锁定旧版的机器可通过 `[15] → [2]` 安装新固定版，核心通过配置检查并成功启动后才会更新版本锁。
+- 新增 Snell v6 直连节点，默认使用 `mode: default` 并为每条节点生成独立 PSK。支持 TCP 监听、UDP 转发，以及 Mihomo YAML、sing-box 自定义 JSON 和 Surge 配置行导出。Mihomo 客户端需使用 `1.19.34` 或以上版本。
+- `[13] 更新脚本` 现在会逐个比较四个组件的内容。内容相同时提示无变化，有变化时列出实际替换的组件。更新结果会显示主脚本路径和固定核心目标，方便在重新打开脚本前核对。
+
+### 2026.11.04
+
+- 进阶中转与端口转发菜单统一在结果显示后等待一次回车，避免成功或错误提示被下一轮菜单清屏；取消操作和返回上级菜单不增加等待。
+
+### 2026.11.03
+
+- Xray 节点管理新增 `[5] VLESS + XHTTP + Reality`：生成随机路径、Reality 密钥和分享链接，使用空 flow，并通过既有配置校验、服务重启及失败回滚流程提交。
+- Xray 管理器生成的 Mihomo Reality 节点配置补充 `support-x25519mlkem768: true`；VLESS + XHTTP + Reality 同时输出 H2 / stream-one 的 YAML 条目，并在分享链接中携带同名扩展参数。分享链接导入流程仍取决于客户端或订阅转换器。
+- Xray 添加节点菜单按分组顺序连续编号：Reality `[1-5]`、TLS `[6-8]`、Shadowsocks `[9]`，选项分发与文档同步调整。
+- 主菜单 `[18]` 允许在未安装 sing-box 时进入；中转节点操作仍要求核心。端口转发按实际 nftables 写入能力选择引擎，具备能力时可独立使用内核转发，受限环境缺少核心时明确提示安装后再创建用户态规则。
+
+### 2026.10.31
+
+- 修复 Alpine 上 BusyBox 自带 `crontab`/`crond` 导致 Argo 守护误以为开机自启已就绪的问题：实际运行 OpenRC 时按需安装可用的 cron 服务，校验其已加入 `default` 运行级别且处于运行状态；启用失败则拒绝创建没有重启自愈能力的 Argo 节点。已有 Argo 节点在更新后首次打开管理脚本时也会补齐守护；无 OpenRC PID 1 的容器仍需在容器启动流程中运行 cron。
+
+### 2026.10.30
+
+- Argo 守护改为识别 `cron` 和 `crond` 两种进程名，避免服务已启动却被误判为失败；隧道创建只在保存节点后检查一次守护，手动重启时先确认守护可用。
+- 脚本管理的 NTP 状态仅在首次探测、可达状态变化或配置变化时提示；普通节点操作仍会进行启动前探测，但不会反复打印相同的成功信息。
+- 第三方 HTTP/HTTPS 落地节点导入显示具体链接与手动输入示例；HTTPS 在写配置前探测证书、验证可用 SNI，并仅在取得证书且用户明确确认时允许逐节点跳过校验。
+
+### 2026.10.29
+
+- Hysteria2 中转入口新增可选 Salamander QUIC 混淆，自动生成混淆密码，并同步写入服务端入站、分享链接和 Clash/Mihomo 配置；端口跳跃范围也同步写入客户端 YAML 的 `ports` 字段。
+
+### 2026.10.24
+
+- 中转入口新增客户端连接地址选择，支持 IPv4、IPv6 和域名；解决出口 IP 与入口 IP 不同或有多个入口地址时，分享链接和 Clash/Mihomo 配置写错地址的问题。
+- Argo 元数据同步改为逐条 JSON 读取，避免 VLESS 空密码字段造成错位；根据原始 WS 路径识别并重建已有的异常分享链接。
+- Alpine 的 cron 启动在 OpenRC 服务不可用时回退直接运行 `crond`，同时保留正常 OpenRC 环境下的开机启用设置。无 init 的容器仍需在容器启动流程中运行 cron，才能保证容器重启后持续守护。
+
+### 2026.10.22
+
+- PR #18 修复 Argo 节点预览在进入子菜单后分享链接被污染的问题：`_sync_argo_early_data()` 改为逐条紧凑 JSON 读取，避免 VLESS 的空 `password` 字段使后续字段错位；异常 `path` 不再参与链接重生成。旧逻辑持久化的是错误的 `share_link`，元数据 `path` 通常仍保留原值。
+- PR #18 为 Alpine 容器中不可用的 OpenRC cron 服务加入直接启动 `crond` 的回退路径。
+
+### 2026.09.05
+
+- 修复 SS2022 在漂移时钟及容器中的时间补偿策略：默认 NTP 从 `30m` 调整为 `1m`，取消按 Podman 名称删除默认 NTP，加入有界探测与备用源、旧默认配置迁移、自定义配置保护及时间诊断；系统校时不再在容器中尝试修改宿主机时间。
+- 修复 DDNS 端口转发在 cron 精简环境下找不到 `nft`、导致域名 IP 已变化但规则未同步的问题；已有定时任务更新脚本后即可生效，并补充解析、规则更新、回滚与持久化失败日志及失败退出状态。
+- sing-box 与 Xray 的 Shadowsocks 创建菜单统一补齐 `aes-128-gcm`、`aes-256-gcm`、`chacha20-ietf-poly1305`、`xchacha20-ietf-poly1305` 和三种 SS2022 加密方式，并保留原有 Padding、ShadowTLS 组合。
+- SS2022 改为按算法生成严格长度的 Base64 密钥：AES-128 使用 16 字节，AES-256 与 ChaCha20 使用 32 字节；sing-box 批量创建同步支持七种纯 SS 加密方式。
+- sing-box `[5] 修改节点` 在重新生成 Shadowsocks 认证信息时复用相同的密钥规则，并同步更新服务端配置、元数据、分享链接与 Clash/Mihomo 配置。
+
+### 2026.09.04
+
+- 修复 sing-box 1.14 在部分 Linux/systemd-resolved 环境中使用 local DNS 时查询可能阻塞 10 秒的问题；新配置默认启用 `prefer_go`，旧配置启动时自动迁移并保留原 DNS 地址与解析策略。
+- 继续收紧 128 MB 容器安装路径：Debian 依赖改为逐包、无 recommends、无 dpkg PTY 安装；Podman 默认配置不再启用容易因 UDP 123 受限而阻塞启动的 NTP。
+- 修复服务启动继承共享锁文件描述符、systemd 失败状态未清理，以及 Argo 临时节点空字段错位导致名称和凭据元数据串位的问题。
+- Argo 临时隧道改为结合系统解析与 Cloudflare DoH 确认域名已经完成 DNS 发布后才提交；首个域名未发布时会清理并自动重试一次，避免本机负缓存误判或生成表面成功但无法解析的节点。
+- 修复主卸载先删元数据后停 Argo、遗留 sing-box/Xray 服务与定时器、以及误删用户 MOTD 分隔行的问题；卸载现在按进程、规则、服务、状态的依赖顺序清理。
+- 批量创建进一步校验单一端口范围和 Shadowsocks 选项，避免畸形范围或 Shell 通配符参与拆词；任何非法输入都会在写配置前拒绝。
+- 管理脚本更新改为四个组件全部预下载、校验后再统一提交；任一组件失败会保持整组旧文件，并拒绝把较新的本地版本自动降级。
+- 修复 Alpine/BusyBox 下 Xray 原子 JSON 临时文件模板不兼容；自签 TLS 链接优先使用证书指纹，兼容已移除 `allowInsecure` 的新版 Xray。
+- 修复 Podman 低内存安装跳过 `cron` 后 Argo 节点缺少自动守护的问题：仅在使用 Argo 时按需安装并启动 cron；守护创建失败会回滚节点，避免留下无法自愈的半成品配置。
+- sing-box 与 Xray 统一加入基于物理内存、cgroup `memory.max`/`memory.high` 的 `GOMEMLIMIT`；128 MB 档由 `48MiB` 收紧到约 `40MiB`，并覆盖 systemd、OpenRC、direct 三种启动方式。
+
+### 2026.09.03
+
+- sing-box 核心安装加入二级选择：可跟随最新稳定版，或安装并永久锁定 `1.13.21` 固定版；锁定后拒绝后续核心升级。
+- 固定版与最新版统一校验官方发布状态、精确资产名称、SHA-256 和二进制实际版本，并继续保留组合配置检查、服务启动验证及失败回滚。
+- 按 sing-box 1.14 移除项复核配置：保留 1.12+ typed DNS 和 `default_domain_resolver`，清理已失效的旧版 DNS 兼容环境变量。
+
+### 2026.09.01
+
+- sing-box 与中转入口统一明确为 `VLESS + TCP + Reality + Vision`，并保留旧内部标签以兼容已有节点。
+- 第三方导入收敛为 VLESS Reality Vision、纯 VLESS TCP、SS AES-128/256-GCM 四个链接选项，以及无认证/带认证两类手动 SOCKS5。
+- VLESS 解析结果显式写入 `network: "tcp"`；中转 schema 同步拒绝缺少 network、非 TCP 传输及不符合所选类型的节点。
+
+### 2026.08.31
+
+- 修复 128 MB Podman Alpine 安装 sing-box 时可能被 OOM Kill：跳过容器中无效的可选依赖，改为流式下载、校验和解压，并清理中断安装的临时目录。
+- 端口转发改为实际写入测试规则的 nftables 能力探测：LXC/KVM 有权限时使用 nftables，Podman 等受限容器自动降级为 sing-box 用户态转发。
+
+### 2026.08
+
+- 增加跨脚本共享锁、原子 JSON/YAML 写入、事务快照和失败回滚；修复 Xray 双栈监听迁移、YAML 精确删除和端口联动更新。
+- 加固核心与工具下载校验、候选配置检查、旧核心回滚，以及 PID、日志、证书、Token、元数据、临时文件和运行目录权限。
+- 完善主节点、中转、Xray、端口转发和 Hysteria2 跳跃范围之间的冲突识别；nftables 域名目标刷新调整为每分钟执行并支持 IPv4/IPv6。
+
+### 2026.07.27
+
+- 连接日志加入自动清理，避免小磁盘机器日志占满空间；主菜单加入 sing-box DNS 设置。
+
+### 2026.06.11
+
+- Argo 加入 Early Data；sing-box 新增 VLESS + gRPC + TLS；TLS 节点链接加入自签证书 SHA-256 指纹，并分别输出直连与 Cloudflare 场景链接。
+
+### 2026.05.29
+
+- 端口转发由 iptables 迁移到 nftables；受限 Podman 容器继续使用 sing-box 用户态转发；补充主节点、中转和 Hysteria2 跳跃范围的端口冲突检查。
+
+### 2026.05.24
+
+- 依赖改为首次安装和缺失时检查，减少重复执行包管理器；AnyTLS 增加 Any-Reality 创建选项。
+
+### 2026.05.04
+
+- 优化 Docker/Podman Alpine、Debian 安装流程和低内存解压；简化 sing-box/Xray 安装流程；将时间同步拆分为主菜单独立功能。
+
+### 2026.04.26
+
+- 完善当时的 iptables 内核转发与 sing-box 用户态转发组合；修复 LXC 环境的 Hysteria2 端口跳跃遗留问题。
+
+### 2026.04.07
+
+- iptables 转发加入域名目标和定时解析刷新；新增 SS2022 + ShadowTLS v3 组合，并通过 `clash.yaml` 提供客户端配置。
+
+### 2026.03.24
+
+- 当时加入 LXC/KVM 环境识别：LXC 使用 sing-box TCP 转发，KVM 使用 iptables TCP+UDP 转发；同时精简交互流程。该引擎策略后续已被 nftables 能力探测替代。
+
+### 2026.03.08
+
+- 移除快速三节点部署；核心改为按需手动安装；修复 Argo 隧道小概率未触发进程守护的问题。
+
+### 2026.03.04
+
+- 修复 Hysteria2 端口跳跃和中转仅监听 IPv4 的问题；sing-box/Xray 统一补充经典 SS、SS2022、Padding 及 Base64 分享链接处理。
+
+### 2026.03.01
+
+- 适配 sing-box 1.13 DNS 结构并保留逃生环境变量；Alpine 改用 musl 核心；显示 sing-box/Xray 版本；端口转发规则支持命名。
+
+### 2026.02.24
+
+- 中转脚本加入 sing-box 用户态端口转发；修复第三方域名节点因默认 DNS 选择造成的连通问题，解析 DNS 改用 Cloudflare。
+
+### 2026.02.21
+
+- 新增 `xray_manager.sh` 和 Xray-core 双核心管理，支持 8 种 Xray 节点；主菜单加入 Xray 状态；增加 XHTTP/gRPC TLS 等 Cloudflare 回源协议。
+
+### 2026.02.15
+
+- 完成主脚本、中转脚本和解析器的进一步重构；加入批量节点部署、端口数量计算、连续端口输入及冲突检查。
+
+### 2026.02.06
+
+- 项目拆分为 `singbox.sh`、`advanced_relay.sh`、`parser.sh`；扩展落地 Token 和第三方节点中转流程；主菜单加入 Argo 状态，Argo 端口支持自定义。
+
+### 2026.02.02
+
+- 节点创建成功后直接显示分享链接；当时新增 SS2022 AES-128-GCM + Padding；默认伪装域名由微软域名调整为苹果域名。
+
+### 2026.01.27
+
+- 优化测速时的内存回收，降低 sing-box 被杀死的概率；简化 Hysteria2 带宽参数；调整 AnyTLS Padding 以兼顾伪装和性能。
+
+### 2026.01.25
+
+- 加入 Argo 固定隧道，可直接从 Cloudflare 提供的 Windows/Linux 命令中提取完整 Tunnel Token。
+
+### 2026.01.19
+
+- 加入定时重启和时区提示；曾加入快速三节点部署，后续已于 2026.03.08 移除。
+
+### 2026.01.13
+
+- 加入 Hysteria2 端口跳跃和应用层多端口监听，改善 LXC/NAT 环境兼容性；同步优化主脚本与子脚本交互。
+
+### 2026.01.09
+
+- VLESS-WS-TLS、Trojan-WS-TLS 新增自签证书部署；加入 Argo 临时隧道，并针对 128 MB Debian/Alpine 做初步低内存适配。
+
+### 2025.12.14
+
+- 新增 AnyTLS 节点及 AnyTLS 中转入口；修复生成落地 Token 时重新获取 IP，改为保留节点创建时使用的地址。
 
