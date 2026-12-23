@@ -2,7 +2,7 @@
 
 一套面向 Linux 服务器的 sing-box + Xray 双核心管理脚本，提供节点创建、服务管理、落地/中转、第三方节点导入、端口转发、Argo 隧道和 Clash/Mihomo 配置输出。
 
-当前文档按以下脚本版本整理：`singbox.sh v37`、`advanced_relay.sh`（与主脚本一同维护）、`xray_manager.sh v3.1.8`。
+当前文档按以下脚本版本整理：`singbox.sh v39`、`advanced_relay.sh`（与主脚本一同维护）、`xray_manager.sh v3.1.8`。
 
 > 脚本需要 root 权限。请仅在拥有管理权或明确授权的服务器和网络中使用。
 
@@ -290,8 +290,10 @@ Mihomo 的 `support-x25519mlkem768` 是客户端配置字段，不写入 Xray �
 | `/usr/local/etc/xray/outbound-policy.json` | Xray 私网出站开关（默认禁止） |
 | `/usr/local/etc/xray/metadata.json` | Xray 节点元数据和分享链接 |
 | `/run/singboxlite/xray.pid` | direct 模式下由主脚本、Xray 管理器和中转脚本共用的 Xray PID 文件 |
-| `/var/log/sing-box.log` | sing-box 日志 |
-| `/var/log/singbox_argo.log` | Argo 日志 |
+| `/var/log/sing-box.log` | sing-box 应用日志（systemd / OpenRC / direct 统一写入此文件） |
+| `/var/log/xray.log` | Xray 应用日志（systemd / OpenRC / direct 统一写入此文件） |
+| `/var/log/singbox_argo.log` | Argo 主日志 |
+| `/var/log/singbox_argo_*.log` | 按端口区分的 Argo 隧道日志 |
 
 状态文件可能包含 UUID、密码、私钥和分享链接，请不要公开上传服务器上的配置目录。
 
@@ -305,6 +307,9 @@ Mihomo 的 `support-x25519mlkem768` 是客户端配置字段，不写入 Xray �
 - sing-box、Xray 和 yq 下载执行来源约束、SHA-256 校验和可执行性检查。
 - 新核心替换前后会检查版本；已有配置存在时还会执行组合配置校验。
 - 敏感配置默认按 root-only 权限保存，临时文件和运行目录会限制权限并清理。
+- 脚本产生的专用日志自动回收：cron 每小时第 17 分钟执行 `cleanup-logs`；单文件达到 10MB 时保留末尾 1000 行，满 48 小时再整文件清空。覆盖 `/var/log/sing-box.log`、`/var/log/xray.log`、`/var/log/singbox_argo.log`、`/var/log/singbox_argo_*.log`、遗留的 `/tmp/singbox_argo_*.log`，以及中转脚本写入的 `/usr/local/etc/sing-box/relay_operations.log`。按大小回收时在原文件上截断并写回末尾 1000 行，不替换文件，因此正在运行、已打开该日志的 sing-box / Xray / cloudflared 之后仍写入同一个可见文件。不清理整份 `/var/log/syslog`、整个 journal 或 `/var/log/messages`；脚本通过 `logger` 写入系统日志的少量守护记录留在那里。
+- systemd 下 sing-box / Xray 服务把 stdout/stderr 重定向到上述专用文件（`StandardOutput=append:`）；OpenRC 使用 `output_log`/`error_log`。进入主脚本时会检测并修复仍指向 journal 的旧服务文件。
+- 固定 Argo 隧道的 cloudflared 改为以追加方式（`>>`）写 `/var/log/singbox_argo_<端口>.log`，启动前仍会先清空该文件。旧版本用 `>` 启动且一直未重启的固定隧道，回收后它的写入位置仍停在旧偏移，会在日志中留下不占磁盘的空洞，文件大小看起来又变大；重启一次该隧道后恢复正常。
 - VLESS/Trojan 等可能由 Xray 核心运行的自签 TLS 分享链接优先输出 `pcs` 固定证书，不再同时输出新版 Xray 已拒绝的 `insecure` 参数。普通 AnyTLS 由 sing-box 核心运行；v2rayN 7.24.9 导入分享链接时虽读取 `pcs`，生成 sing-box 出站时却不应用它，因此默认自签证书的 AnyTLS 链接使用 `insecure=1`，与 Clash YAML 的 `skip-cert-verify: true` 一致。该方式会跳过证书身份验证；需要验证身份时请使用自有域名与受信任证书，或继续使用 Any-Reality。
 - 第三方解析器只输出最小允许 schema，中转脚本会再次校验字段和值。
 
@@ -314,6 +319,8 @@ Mihomo 的 `support-x25519mlkem768` 是客户端配置字段，不写入 Xray �
 
 ### 2026.12.23
 
+- 脚本 `v39` 修正：按大小回收改为原地截断并写回末尾 1000 行，不再用临时文件 `mv` 替换日志，避免运行中的服务继续写已删除的旧文件、路径上的日志不再增长。清理清单加入 `/usr/local/etc/sing-box/relay_operations.log`，Argo 守护进程的按大小回收与每小时清理、48 小时清空使用同一份清单。固定 Argo 隧道改为以 `>>` 追加写日志。
+- 脚本 `v39`：为脚本自身产生的日志补齐自动清理与回收。systemd 下 sing-box / Xray 改为 `StandardOutput/StandardError=append` 写入 `/var/log/sing-box.log` 与 `/var/log/xray.log`；OpenRC 的 Xray 补 `output_log`/`error_log`；进入主脚本时迁移仍输出到 journal 的旧服务文件。`cleanup-logs` 每小时按 10MB 阈值截断（保留末尾 1000 行），满 48 小时清空专用日志文件；覆盖 Argo 与遗留 `/tmp/singbox_argo_*.log`。不整份清空 syslog、整个 journal 或 messages。
 - 脚本 `v38`：新建主配置写入 `log.level=warn`；存量机器在进入主脚本或升级/切换核心时，若合并后仍缺少有效级别且未 `disabled`，则仅向主配置补 `warn`，保留已有级别、禁用状态与其它自定义 log 字段；候选配置先与真实 `relay.json` 组合校验再原子替换。
 - 目的：避免上游在缺省级别时落到 TRACE，经 journal/syslog 占满系统盘。不改核心、不改 logrotate、不在安装升级流程中清理现场 syslog。
 
