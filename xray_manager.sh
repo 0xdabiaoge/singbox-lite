@@ -1751,8 +1751,16 @@ _add_vless_h2_tls() {
     
     _xray_atomic_modify_json "$XRAY_CONFIG" ".inbounds += [$inbound]" || return 1
     
-    # Clash YAML - mihomo 不支持 XHTTP，跳过写入
-    _warn "mihomo/Clash 不支持 XHTTP 传输层，此节点仅支持 V2rayN/Xray 客户端"
+    # Clash YAML - Mihomo 支持 VLESS + XHTTP + TLS；字段与主脚本 Biao-Box 的同类型节点对齐。
+    # 本节点始终使用自签证书，因此 skip-cert-verify 为 true；显式写 stream-one，
+    # 避免 Mihomo 在非 Reality 的 auto 模式下退回 packet-up。
+    local proxy_json
+    proxy_json=$(jq -n --arg n "$name" --arg s "$yaml_ip" --argjson p "$port" --arg u "$uuid" \
+        --arg sn "$sni" --arg pa "$path" \
+        '{name:$n, type:"vless", server:$s, port:$p, uuid:$u, tls:true, network:"xhttp",
+          servername:$sn, alpn:["h2"], "client-fingerprint":"chrome", "skip-cert-verify":true,
+          "xhttp-opts":{"path":$pa, "mode":"stream-one", "host":$sn}}') || return 1
+    _xray_add_node_to_yaml "$proxy_json" || return 1
     
     local cert_pcs=$(_cert_sha256_hex "$cert_path")
     local insecure_param="&insecure=1"

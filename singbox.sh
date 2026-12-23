@@ -6,7 +6,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:
 umask 077
 
 # 基础路径定义
-export SCRIPT_VERSION="37"
+export SCRIPT_VERSION="38"
 export DEFAULT_SNI="www.analog.com"
 export WS_EARLY_DATA_SIZE="2560"
 export WS_EARLY_DATA_HEADER="Sec-WebSocket-Protocol"
@@ -3887,6 +3887,9 @@ _initialize_config_files() {
         # 初始化包含完整 dns 配置和路由策略的基础文件，以支持中转第三方域名节点
         cat > "$CONFIG_FILE" << 'EOF'
 {
+  "log": {
+    "level": "warn"
+  },
   "ntp": {
     "enabled": true,
     "server": "time.apple.com",
@@ -4139,6 +4142,156 @@ _check_and_fix_dns() {
     return 1
 }
 
+
+
+# 热修复：上游在 log.level 为空时默认 LevelTrace，journal/syslog 会迅速占满磁盘。
+# 仅当合并后仍无有效级别且未 disabled 时，向主配置补 "log.level=warn"；
+# 保留已有级别、disabled=true 及其他自定义 log 字段；不改写 relay.json。
+# 先生成候选并与真实 relay.json 组合校验，通过后再原子替换；失败保留原文件。
+_check_and_fix_log_level() {
+    _with_state_lock _check_and_fix_log_level_locked
+}
+_check_and_fix_log_level_locked() {
+    if [ ! -s "$CONFIG_FILE" ]; then
+        return 1
+    fi
+    if [ ! -x "$SINGBOX_BIN" ]; then
+        return 1
+    fi
+    _ensure_relay_config || return 1
+
+    local main_type relay_type
+    if ! main_type=$(jq -r '
+        if has("log") | not then "missing"
+        elif .log == null then "null"
+        else (.log | type) end
+    ' "$CONFIG_FILE" 2>/dev/null); then
+        _error "主配置 JSON 无效，已跳过日志级别迁移并保留原文件: $CONFIG_FILE"
+        return 1
+    fi
+    case "$main_type" in
+        missing|null|object) ;;
+        *)
+            _error "主配置 log 字段类型异常（${main_type}），已跳过迁移并保留原文件。"
+            return 1
+            ;;
+    esac
+
+    if [ -s "$RELAY_CONFIG_FILE" ]; then
+        if ! relay_type=$(jq -r '
+            if has("log") | not then "missing"
+            elif .log == null then "null"
+            else (.log | type) end
+        ' "$RELAY_CONFIG_FILE" 2>/dev/null); then
+            _error "中转配置 JSON 无效，已跳过日志级别迁移并保留原文件: $RELAY_CONFIG_FILE"
+            return 1
+        fi
+        case "$relay_type" in
+            missing|null|object) ;;
+            *)
+                _error "中转配置 log 字段类型异常（${relay_type}），已跳过迁移并保留原文件。"
+                return 1
+                ;;
+        esac
+    else
+        relay_type="missing"
+    fi
+
+    local main_disabled main_level relay_disabled relay_level
+    main_disabled=$(jq -r 'if (.log | type) == "object" and ((.log.disabled // false) == true) then "true" else "false" end' "$CONFIG_FILE" 2>/dev/null) || return 1
+    main_level=$(jq -r '
+        if (.log | type) != "object" then ""
+        elif (.log | has("level") | not) then ""
+        elif (.log.level | type) != "string" then "__invalid__"
+        else (.log.level // "")
+        end
+    ' "$CONFIG_FILE" 2>/dev/null) || return 1
+
+    if [ -s "$RELAY_CONFIG_FILE" ]; then
+        relay_disabled=$(jq -r 'if (.log | type) == "object" and ((.log.disabled // false) == true) then "true" else "false" end' "$RELAY_CONFIG_FILE" 2>/dev/null) || return 1
+        relay_level=$(jq -r '
+            if (.log | type) != "object" then ""
+            elif (.log | has("level") | not) then ""
+            elif (.log.level | type) != "string" then "__invalid__"
+            else (.log.level // "")
+            end
+        ' "$RELAY_CONFIG_FILE" 2>/dev/null) || return 1
+    else
+        relay_disabled="false"
+        relay_level=""
+    fi
+
+    if [ "$main_level" = "__invalid__" ] || [ "$relay_level" = "__invalid__" ]; then
+        _error "log.level 类型异常，已跳过迁移并保留原文件。"
+        return 1
+    fi
+
+    # 主配置或中转已有有效级别 / disabled=true 时保留（合并后已有有效日志策略）。
+    if [ "$main_disabled" = "true" ] || [ -n "$main_level" ]; then
+        return 1
+    fi
+    if [ "$relay_disabled" = "true" ] || [ -n "$relay_level" ]; then
+        return 1
+    fi
+
+    _warn "检测到 sing-box 配置缺少有效 log.level（上游默认 TRACE），正在补全为 warn..."
+
+    local candidate backup_file check_result mode owner group
+    candidate=$(mktemp "${CONFIG_FILE}.logfix.candidate.XXXXXX") || return 1
+    backup_file=$(mktemp "${CONFIG_FILE}.logfix.backup.XXXXXX") || { rm -f "$candidate"; return 1; }
+
+    # 只补 level，保留用户已有的 output/timestamp/disabled 等字段。
+    if ! jq '
+        .log = ((.log // {}) | . + {"level": "warn"})
+    ' "$CONFIG_FILE" > "$candidate"; then
+        _error "生成日志级别候选配置失败，已保留原文件。"
+        rm -f "$candidate" "$backup_file"
+        return 1
+    fi
+    if ! jq empty "$candidate" >/dev/null 2>&1; then
+        _error "候选配置 JSON 无效，已保留原文件。"
+        rm -f "$candidate" "$backup_file"
+        return 1
+    fi
+
+    mode=$(stat -c '%a' "$CONFIG_FILE" 2>/dev/null || echo 600)
+    owner=$(stat -c '%u' "$CONFIG_FILE" 2>/dev/null || echo "")
+    group=$(stat -c '%g' "$CONFIG_FILE" 2>/dev/null || echo "")
+    chmod "$mode" "$candidate" 2>/dev/null || chmod 600 "$candidate" 2>/dev/null || true
+    if [ -n "$owner" ] && [ -n "$group" ]; then
+        chown "$owner:$group" "$candidate" 2>/dev/null || true
+    fi
+
+    if ! check_result=$(_check_combined_config_files "$SINGBOX_BIN" "$candidate" "$RELAY_CONFIG_FILE" 2>&1); then
+        _error "日志级别候选配置未通过 config.json + relay.json 组合校验，已保留原文件："
+        echo "$check_result"
+        rm -f "$candidate" "$backup_file"
+        return 1
+    fi
+
+    if ! cp -p "$CONFIG_FILE" "$backup_file"; then
+        _error "无法创建日志级别迁移备份，已保留原文件。"
+        rm -f "$candidate" "$backup_file"
+        return 1
+    fi
+
+    if ! mv -f "$candidate" "$CONFIG_FILE"; then
+        _error "替换主配置失败，已保留原文件。"
+        rm -f "$candidate" "$backup_file"
+        return 1
+    fi
+
+    if ! check_result=$(_check_combined_config_files "$SINGBOX_BIN" "$CONFIG_FILE" "$RELAY_CONFIG_FILE" 2>&1); then
+        _error "替换后组合校验失败，正在回滚："
+        echo "$check_result"
+        mv -f "$backup_file" "$CONFIG_FILE" || _error "回滚主配置失败，备份在: $backup_file"
+        return 1
+    fi
+
+    rm -f "$backup_file"
+    _success "已将主配置 log.level 补全为 warn（保留其他 log 字段）。"
+    return 0
+}
 _generate_self_signed_cert() {
     local domain="$1"
     local cert_path="$2"
@@ -8457,6 +8610,8 @@ _do_update_singbox() {
     _init_relay_config
     _ensure_relay_config || { _rollback_singbox_binary; return 1; }
     _secure_state_permissions
+    # 升级/切换核心时也会走到这里：为存量缺 level 的配置补 warn，再做组合校验。
+    _check_and_fix_log_level || true
 
     local check_result
     if ! check_result=$(_check_combined_config_files "$SINGBOX_BIN" "$CONFIG_FILE" "$RELAY_CONFIG_FILE" 2>&1); then
@@ -9719,6 +9874,11 @@ main() {
         
         # 3.3 [热修复] 检测并补充 DNS 模块
         if _check_and_fix_dns; then
+            config_updated=true
+        fi
+
+        # 3.4 [热修复] 补全缺失的 sing-box log.level（默认 warn，避免 TRACE 占满磁盘）
+        if _check_and_fix_log_level; then
             config_updated=true
         fi
 

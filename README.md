@@ -253,7 +253,7 @@ sing-box 用户态 UDP 转发的性能通常低于 nftables，但适合没有 ne
 | 3 | Trojan + XHTTP + Reality | Mihomo/Clash 不支持 XHTTP |
 | 4 | Trojan + gRPC + Reality | 客户端需支持 gRPC Reality |
 | 5 | VLESS + XHTTP + Reality | H2、空 Vision flow；生成分享链接，并写入含 `support-x25519mlkem768: true` 的 Mihomo YAML |
-| 6 | VLESS + XHTTP + TLS | 面向 Xray 客户端；可用于 CF H2 回源 |
+| 6 | VLESS + XHTTP + TLS | 可用于 CF H2 回源；生成分享链接，并写入 Mihomo YAML（`network: xhttp`、`alpn: [h2]`、`xhttp-opts.mode: stream-one`、`skip-cert-verify: true`） |
 | 7 | VLESS + gRPC + TLS | 使用 CF 时需开启 gRPC 并正确配置 SSL 模式 |
 | 8 | Trojan + gRPC + TLS | 使用 CF 时需开启 gRPC 并正确配置 SSL 模式 |
 | 9 | VLESS + TCP | 明文传输；新版 Xray 客户端拒绝公网地址，可改选 sing-box 客户端核心 |
@@ -311,6 +311,11 @@ Mihomo 的 `support-x25519mlkem768` 是客户端配置字段，不写入 Xray �
 ## 更新日志
 
 以下记录保留项目历次主要修改。早期条目描述的是当时实现；如果与当前功能不同，应以前文的当前支持范围为准。
+
+### 2026.12.23
+
+- 脚本 `v38`：新建主配置写入 `log.level=warn`；存量机器在进入主脚本或升级/切换核心时，若合并后仍缺少有效级别且未 `disabled`，则仅向主配置补 `warn`，保留已有级别、禁用状态与其它自定义 log 字段；候选配置先与真实 `relay.json` 组合校验再原子替换。
+- 目的：避免上游在缺省级别时落到 TRACE，经 journal/syslog 占满系统盘。不改核心、不改 logrotate、不在安装升级流程中清理现场 syslog。
 
 ### 2025.12.14
 
